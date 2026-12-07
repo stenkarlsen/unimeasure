@@ -1,0 +1,679 @@
+# Nivåmåler for gjæringstanker (Brewtools MiniUni m.fl.)
+# Skjerm: Sunton ESP32-8048S043C (4,3", 800x480, ESP32-S3)
+# Sensorer: HC-SR04P (avstand), DS18B20 (lufttemperatur), valgfri batterimåling
+#
+# Én fil for alle: virker med og uten batteri. Wi-Fi settes opp fra skjermen
+# eller fra nettleseren ved første installasjon. Oppdateringer hentes fra
+# GitHub Pages når man trykker «Oppdater» på skjermen.
+
+substitutions:
+  name: nivamaler
+  friendly_name: Nivåmåler
+  # Disse to fylles inn automatisk av GitHub-byggingen.
+  fw_version: "dev"
+  manifest_url: "https://stenkarlsen.github.io/unimeasure/firmware/manifest.json"
+  # Pinner (se koblingsskjemaet)
+  pin_trig: GPIO17   # P4-3
+  pin_echo: GPIO18   # P4-4
+  pin_temp: GPIO11   # P2-2
+  pin_batt: GPIO12   # P2-3
+  pin_backlight: GPIO2
+
+packages:
+  ui: !include nivamaler/ui.yaml
+
+esphome:
+  name: ${name}
+  friendly_name: ${friendly_name}
+  name_add_mac_suffix: true
+  project:
+    name: stenandre.nivamaler
+    version: ${fw_version}
+  includes:
+    - nivamaler/nivamaler.h
+  on_boot:
+    - priority: -100
+      then:
+        - light.turn_on:
+            id: backlight
+            brightness: !lambda "return id(g_brightness) / 100.0f;"
+        - script.execute: refresh_all
+        - if:
+            condition:
+              lambda: "return !id(g_onboarded);"
+            then:
+              - lvgl.page.show: p_onb1
+            else:
+              - lvgl.page.show: p_main
+
+esp32:
+  board: esp32-s3-devkitc-1
+  variant: esp32s3
+  flash_size: 16MB
+  cpu_frequency: 240MHZ
+  framework:
+    type: esp-idf
+    sdkconfig_options:
+      CONFIG_ESP32S3_DATA_CACHE_64KB: "y"
+      CONFIG_ESP32S3_DATA_CACHE_LINE_64B: "y"
+      CONFIG_SPIRAM_FETCH_INSTRUCTIONS: "y"
+      CONFIG_SPIRAM_RODATA: "y"
+
+psram:
+  mode: octal
+  speed: 80MHz
+
+# Lagrer kalibrering raskt etter endring (vi tvinger også lagring i koden).
+preferences:
+  flash_write_interval: 10s
+
+logger:
+  level: INFO
+  # USB-C-kontakten går via en USB-serie-brikke til UART0.
+  hardware_uart: UART0
+
+# Valgfritt: gjør at Home Assistant kan finne måleren. Måleren virker uten.
+api:
+  reboot_timeout: 0s
+
+ota:
+  - platform: esphome
+  - platform: http_request
+    on_begin:
+      - lvgl.label.update:
+          id: lbl_upd_status
+          text: "Laster ned …"
+    on_progress:
+      - lvgl.bar.update:
+          id: bar_upd
+          value: !lambda "return (int) x;"
+      - lvgl.label.update:
+          id: lbl_upd_status
+          text: !lambda 'return "Laster ned … " + nivamaler::fmt0(x) + " %";'
+    on_end:
+      - lvgl.label.update:
+          id: lbl_upd_status
+          text: "Ferdig. Starter på nytt …"
+    on_error:
+      - lvgl.label.update:
+          id: lbl_upd_status
+          text: "Oppdateringen feilet. Prøv igjen."
+      - lvgl.widget.show: btn_upd_go
+
+wifi:
+  # Ingen faste Wi-Fi-opplysninger: settes opp av brukeren.
+  ap:
+    ssid: "Nivamaler-oppsett"
+    ap_timeout: 30s
+  on_connect:
+    - script.execute: refresh_status
+    - script.execute: refresh_settings_pages
+    - delay: 20s
+    - component.update: fw_update
+  on_disconnect:
+    - script.execute: refresh_status
+
+captive_portal:
+
+# Lar nettleser-installasjonen spørre om Wi-Fi rett etter første installasjon.
+improv_serial:
+
+http_request:
+  verify_ssl: true
+  timeout: 15s
+
+update:
+  - platform: http_request
+    id: fw_update
+    name: Fastvare
+    source: ${manifest_url}
+    update_interval: 6h
+    on_update_available:
+      - lvgl.widget.show: badge_new
+      - script.execute: refresh_update_page
+
+time:
+  - platform: sntp
+    id: sntp_time
+    timezone: Europe/Oslo
+    on_time_sync:
+      - script.execute: refresh_status
+
+# ---------- Maskinvare ----------
+
+i2c:
+  - id: bus_touch
+    sda: GPIO19
+    scl: GPIO20
+    frequency: 400kHz
+
+display:
+  - platform: mipi_rgb
+    # 4,3"-kortet har samme pinner og tidsoppsett som 5"-modellen.
+    model: ESP32-8048S050
+    id: disp
+    update_interval: never
+    auto_clear_enabled: false
+    dimensions:
+      width: 800
+      height: 480
+
+touchscreen:
+  - platform: gt911
+    id: touch
+    i2c_id: bus_touch
+    on_touch:
+      - if:
+          condition: lvgl.is_paused
+          then:
+            - lvgl.resume:
+            - lvgl.widget.redraw:
+            - light.turn_on:
+                id: backlight
+                brightness: !lambda "return id(g_brightness) / 100.0f;"
+            - lvgl.page.show: p_main
+      - if:
+          condition:
+            lambda: "return id(g_dimmed);"
+          then:
+            - lambda: "id(g_dimmed) = false;"
+            - light.turn_on:
+                id: backlight
+                brightness: !lambda "return id(g_brightness) / 100.0f;"
+            - lvgl.widget.show: status_bar
+            - lvgl.page.show: p_main
+
+output:
+  - platform: ledc
+    id: backlight_pwm
+    pin: ${pin_backlight}
+
+light:
+  - platform: monochromatic
+    id: backlight
+    name: Skjermlys
+    output: backlight_pwm
+    restore_mode: ALWAYS_ON
+    default_transition_length: 300ms
+
+one_wire:
+  - platform: gpio
+    pin: ${pin_temp}
+
+sensor:
+  - platform: ultrasonic
+    id: ultra
+    trigger_pin: ${pin_trig}
+    echo_pin: ${pin_echo}
+    timeout: 2.5m
+    update_interval: never
+    internal: true
+    on_value:
+      - lambda: |-
+          if (std::isnan(x)) return;
+          float d_cm = nivamaler::compensate_distance(x, id(g_temp_c)) * 100.0f;
+          id(g_last_raw_cm) = d_cm;
+          if (id(g_sampling)) id(g_samples).push_back(d_cm);
+          if (id(g_live_active)) {
+            auto &w = id(g_live_window);
+            w.push_back(d_cm);
+            if (w.size() > 7) w.erase(w.begin());
+          }
+
+  - platform: dallas_temp
+    id: temp_air
+    name: Lufttemperatur
+    update_interval: 5s
+    on_value:
+      - lambda: |-
+          id(g_temp_c) = std::isnan(x) ? 20.0f : x;
+      - script.execute: refresh_status
+
+  - platform: adc
+    id: batt_v
+    name: Batterispenning
+    pin: ${pin_batt}
+    attenuation: 12db
+    update_interval: 5s
+    filters:
+      - multiply: 2.0   # to like motstander deler spenningen i to
+      - median:
+          window_size: 5
+          send_every: 1
+    on_value:
+      - script.execute: refresh_status
+
+  - platform: wifi_signal
+    id: wifi_rssi
+    update_interval: 30s
+    internal: true
+
+text_sensor:
+  - platform: wifi_info
+    ip_address:
+      id: wifi_ip
+      internal: true
+    ssid:
+      id: wifi_ssid
+      internal: true
+
+button:
+  - platform: factory_reset
+    id: btn_factory_reset
+    internal: true
+  - platform: restart
+    id: btn_restart
+    internal: true
+
+# ---------- Lagrede verdier ----------
+
+globals:
+  - id: g_cal_dist
+    type: nivamaler::PointArray
+    restore_value: true
+  - id: g_cal_vol
+    type: nivamaler::PointArray
+    restore_value: true
+  - id: g_cal_n
+    type: int
+    restore_value: true
+    initial_value: "0"
+  - id: g_onboarded
+    type: bool
+    restore_value: true
+    initial_value: "false"
+  - id: g_tank_preset
+    type: int          # 0 = MiniUni 50, 1 = egen tank
+    restore_value: true
+    initial_value: "0"
+  - id: g_tank_max
+    type: float
+    restore_value: true
+    initial_value: "50.0"
+  - id: g_target
+    type: float
+    restore_value: true
+    initial_value: "23.0"
+  - id: g_brightness
+    type: int
+    restore_value: true
+    initial_value: "100"
+  - id: g_sleep_min
+    type: int
+    restore_value: true
+    initial_value: "2"
+  - id: g_batt_mode
+    type: int          # 0 = auto, 1 = av
+    restore_value: true
+    initial_value: "0"
+
+  # Ikke lagret
+  - id: g_temp_c
+    type: float
+    initial_value: "20.0"
+  - id: g_samples
+    type: std::vector<float>
+  - id: g_sampling
+    type: bool
+    initial_value: "false"
+  - id: g_live_window
+    type: std::vector<float>
+  - id: g_live_active
+    type: bool
+    initial_value: "false"
+  - id: g_last_raw_cm
+    type: float
+    initial_value: "NAN"
+  - id: g_last_vol
+    type: float
+    initial_value: "NAN"
+  - id: g_last_time
+    type: std::string
+  - id: g_last_stable
+    type: bool
+    initial_value: "true"
+  - id: g_cal_next_vol
+    type: float
+    initial_value: "1.0"
+  - id: g_cal_step
+    type: float
+    initial_value: "1.0"
+  - id: g_measure_mode
+    type: int          # 0 = vanlig, 1 = kalibreringspunkt, 2 = tom tank
+    initial_value: "0"
+  - id: g_confirm_action
+    type: int          # 1 = tilbakestill alt, 2 = slett punkter
+    initial_value: "0"
+  - id: g_dimmed
+    type: bool
+    initial_value: "false"
+  - id: g_cal_msg
+    type: std::string
+
+# ---------- Logikk ----------
+
+script:
+  # Én måling: ca. 25 ekko over 2 sekunder, median og støyfjerning.
+  - id: measure
+    mode: single
+    then:
+      - lambda: |-
+          id(g_samples).clear();
+          id(g_sampling) = true;
+      - repeat:
+          count: 25
+          then:
+            - component.update: ultra
+            - delay: 80ms
+      - delay: 100ms
+      - lambda: |-
+          id(g_sampling) = false;
+      - if:
+          condition:
+            lambda: "return id(g_samples).size() < 5;"
+          then:
+            - lvgl.page.show: p_noecho
+          else:
+            - lambda: |-
+                auto clean = nivamaler::reject_outliers(id(g_samples), 2.0f);
+                float d = nivamaler::median(clean);
+                float sd = nivamaler::stddev(clean);
+                id(g_last_raw_cm) = d;
+                id(g_last_stable) = sd < 0.4f && clean.size() >= id(g_samples).size() * 0.7f;
+                int mode = id(g_measure_mode);
+                if (mode == 0) {
+                  id(g_last_vol) = nivamaler::volume_from_distance(d, id(g_cal_dist), id(g_cal_vol), id(g_cal_n));
+                  auto t = id(sntp_time).now();
+                  id(g_last_time) = t.is_valid() ? t.strftime("%H:%M") : "";
+                } else {
+                  float v = (mode == 2) ? 0.0f : id(g_cal_next_vol);
+                  if (mode == 2) id(g_cal_n) = 0;
+                  bool ok = nivamaler::insert_point(id(g_cal_dist), id(g_cal_vol), id(g_cal_n), d, v);
+                  if (!ok) {
+                    id(g_cal_msg) = "Listen er full (16 punkter).";
+                  } else if (!nivamaler::points_consistent(id(g_cal_dist), id(g_cal_n))) {
+                    id(g_cal_msg) = "Dette punktet passer ikke med de andre. Angre og mål på nytt.";
+                  } else if (!id(g_last_stable)) {
+                    id(g_cal_msg) = "Lagret, men målingen var urolig. Vurder å måle på nytt.";
+                  } else {
+                    id(g_cal_msg) = "Lagret: " + nivamaler::fmt1(v) + " L ved " + nivamaler::fmt1(d) + " cm";
+                  }
+                  if (mode == 1) id(g_cal_next_vol) += id(g_cal_step);
+                  global_preferences->sync();
+                }
+            - script.execute: refresh_all
+            - if:
+                condition:
+                  lambda: "return id(g_measure_mode) == 0;"
+                then:
+                  - lvgl.page.show: p_main
+                else:
+                  - lvgl.page.show: p_cal2
+
+  # Kontinuerlig måling.
+  - id: live_loop
+    mode: restart
+    then:
+      - lambda: |-
+          id(g_live_window).clear();
+          id(g_live_active) = true;
+      - while:
+          condition:
+            lambda: "return id(g_live_active);"
+          then:
+            - component.update: ultra
+            - delay: 200ms
+            - lambda: |-
+                lv_display_trigger_activity(nullptr);  // hindrer dvale under live
+            - script.execute: refresh_live
+
+  - id: refresh_live
+    mode: queued
+    max_runs: 2
+    then:
+      - lambda: |-
+          float d = nivamaler::median(id(g_live_window));
+          id(g_last_vol) = nivamaler::volume_from_distance(d, id(g_cal_dist), id(g_cal_vol), id(g_cal_n));
+      - lvgl.label.update:
+          id: lbl_live_vol
+          text: !lambda "return nivamaler::fmt1(id(g_last_vol));"
+      - lvgl.label.update:
+          id: lbl_live_left
+          text: !lambda |-
+            float left = id(g_target) - id(g_last_vol);
+            if (std::isnan(left)) return std::string("Ingen ekko");
+            if (left <= 0.05f) return std::string("Mål nådd!");
+            return nivamaler::fmt1(left) + " L igjen";
+      - lvgl.bar.update:
+          id: bar_live
+          value: !lambda |-
+            if (std::isnan(id(g_last_vol)) || id(g_target) <= 0) return 0;
+            return (int) std::min(100.0f, id(g_last_vol) / id(g_target) * 100.0f);
+
+  # Oppdaterer alt som vises.
+  - id: refresh_all
+    mode: queued
+    max_runs: 3
+    then:
+      - script.execute: refresh_status
+      - script.execute: refresh_main
+      - script.execute: refresh_cal
+      - script.execute: refresh_settings_pages
+      - script.execute: refresh_update_page
+
+  - id: refresh_status
+    mode: queued
+    max_runs: 3
+    then:
+      - lvgl.label.update:
+          id: lbl_status_temp
+          text: !lambda "return nivamaler::fmt1(id(g_temp_c)) + \" °C\";"
+      - lvgl.label.update:
+          id: lbl_status_clock
+          text: !lambda |-
+            auto t = id(sntp_time).now();
+            return t.is_valid() ? t.strftime("%H:%M") : std::string("--:--");
+      - lvgl.label.update:
+          id: lbl_status_wifi
+          text_color: !lambda "return wifi::global_wifi_component->is_connected() ? lv_color_hex(0xF2F5F0) : lv_color_hex(0x4A5257);"
+      - lvgl.label.update:
+          id: lbl_status_tank
+          text: !lambda "return id(g_tank_preset) == 0 ? std::string(\"MiniUni 50\") : std::string(\"Egen tank\");"
+      - lambda: |-
+          float v = id(batt_v).state;
+          bool present = id(g_batt_mode) == 0 && !std::isnan(v) && v > 2.9f && v < 4.5f;
+          int p = nivamaler::battery_percent(v);
+          const char *sym = p > 80 ? LV_SYMBOL_BATTERY_FULL : p > 55 ? LV_SYMBOL_BATTERY_3 :
+                            p > 30 ? LV_SYMBOL_BATTERY_2 : p > 10 ? LV_SYMBOL_BATTERY_1 : LV_SYMBOL_BATTERY_EMPTY;
+          lv_obj_t *icon = id(lbl_status_batt_icon);
+          lv_obj_t *txt = id(lbl_status_batt);
+          if (!present) {
+            lv_obj_add_flag(icon, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_add_flag(txt, LV_OBJ_FLAG_HIDDEN);
+          } else {
+            lv_obj_remove_flag(icon, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_remove_flag(txt, LV_OBJ_FLAG_HIDDEN);
+            lv_label_set_text(icon, sym);
+            lv_label_set_text(txt, (nivamaler::fmt0(p) + " %").c_str());
+            lv_color_t c = p <= 10 ? lv_color_hex(0xFF5D5D) : lv_color_hex(0x9AA39D);
+            lv_obj_set_style_text_color(icon, c, 0);
+            lv_obj_set_style_text_color(txt, c, 0);
+          }
+
+  - id: refresh_main
+    mode: queued
+    max_runs: 3
+    then:
+      - if:
+          condition:
+            lambda: "return id(g_cal_n) < 2;"
+          then:
+            - lvgl.widget.hide: cont_main_ok
+            - lvgl.widget.show: cont_main_uncal
+            - lvgl.label.update:
+                id: lbl_main_btn
+                text: "Start kalibrering"
+          else:
+            - lvgl.widget.show: cont_main_ok
+            - lvgl.widget.hide: cont_main_uncal
+            - lvgl.label.update:
+                id: lbl_main_btn
+                text: "Mål"
+            - lvgl.label.update:
+                id: lbl_main_vol
+                text: !lambda "return nivamaler::fmt1(id(g_last_vol));"
+            - lvgl.label.update:
+                id: lbl_main_pct
+                text: !lambda |-
+                  if (std::isnan(id(g_last_vol))) return std::string("Trykk «Mål» for å måle");
+                  float pct = id(g_last_vol) / id(g_tank_max) * 100.0f;
+                  return nivamaler::fmt0(pct) + " % av " + nivamaler::fmt0(id(g_tank_max)) + " L";
+            - lvgl.label.update:
+                id: lbl_main_when
+                text: !lambda |-
+                  if (std::isnan(id(g_last_vol))) return std::string("Ingen måling ennå");
+                  if (id(g_last_time).empty()) return std::string("Siste måling");
+                  return "Siste måling · " + id(g_last_time);
+            - lvgl.label.update:
+                id: lbl_main_stable
+                text: !lambda |-
+                  if (std::isnan(id(g_last_vol))) return std::string("");
+                  return std::string(id(g_last_stable) ? "Stabil måling" : "Urolig måling – mål gjerne igjen");
+            - lvgl.bar.update:
+                id: bar_main
+                value: !lambda |-
+                  if (std::isnan(id(g_last_vol)) || id(g_tank_max) <= 0) return 0;
+                  return (int) std::min(100.0f, id(g_last_vol) / id(g_tank_max) * 100.0f);
+            - lvgl.label.update:
+                id: lbl_sleep_vol
+                text: !lambda "return nivamaler::fmt1(id(g_last_vol));"
+
+  - id: refresh_cal
+    mode: queued
+    max_runs: 3
+    then:
+      - lvgl.label.update:
+          id: lbl_cal_next
+          text: !lambda "return nivamaler::fmt1(id(g_cal_next_vol));"
+      - lvgl.label.update:
+          id: lbl_cal_step
+          text: !lambda "return \"Steg: \" + nivamaler::fmt1(id(g_cal_step)) + \" L\";"
+      - lvgl.label.update:
+          id: lbl_cal_points
+          text: !lambda "return nivamaler::points_text(id(g_cal_dist), id(g_cal_vol), id(g_cal_n));"
+      - lvgl.label.update:
+          id: lbl_cal_count
+          text: !lambda "return \"Lagrede punkter: \" + nivamaler::fmt0(id(g_cal_n));"
+      - lvgl.label.update:
+          id: lbl_cal_msg
+          text: !lambda "return id(g_cal_msg);"
+      - lvgl.label.update:
+          id: lbl_points_list
+          text: !lambda "return nivamaler::points_text(id(g_cal_dist), id(g_cal_vol), id(g_cal_n));"
+      - lvgl.label.update:
+          id: lbl_cal3_summary
+          text: !lambda |-
+            std::string s = nivamaler::fmt0(id(g_cal_n)) + " punkter lagret.";
+            if (id(g_cal_n) < 2) s += "\nDu trenger minst 2 punkter (tom tank + ett til).";
+            else if (!nivamaler::points_consistent(id(g_cal_dist), id(g_cal_n))) s += "\nNoen punkter passer ikke sammen. Se listen og mål på nytt.";
+            else s += "\nAlt ser bra ut. Flere punkter gir bedre nøyaktighet.";
+            return s;
+
+  - id: refresh_settings_pages
+    mode: queued
+    max_runs: 3
+    then:
+      - lvgl.label.update:
+          id: lbl_tank_max
+          text: !lambda "return nivamaler::fmt0(id(g_tank_max)) + \" L\";"
+      - lvgl.label.update:
+          id: lbl_target
+          text: !lambda "return nivamaler::fmt1(id(g_target)) + \" L\";"
+      - lvgl.label.update:
+          id: lbl_live_target
+          text: !lambda "return \"Mål: \" + nivamaler::fmt1(id(g_target)) + \" L\";"
+      - lvgl.label.update:
+          id: lbl_brightness
+          text: !lambda "return nivamaler::fmt0(id(g_brightness)) + \" %\";"
+      - lvgl.label.update:
+          id: lbl_sleep_min
+          text: !lambda "return nivamaler::fmt0(id(g_sleep_min)) + \" min\";"
+      - lvgl.label.update:
+          id: lbl_batt_mode
+          text: !lambda "return id(g_batt_mode) == 0 ? std::string(\"Auto\") : std::string(\"Av\");"
+      - lvgl.label.update:
+          id: lbl_tank_name
+          text: !lambda "return id(g_tank_preset) == 0 ? std::string(\"MiniUni 50\") : std::string(\"Egen tank\");"
+      - lvgl.label.update:
+          id: lbl_diag
+          text: !lambda |-
+            std::string s;
+            s += "Rå avstand:  " + nivamaler::fmt1(id(g_last_raw_cm)) + " cm\n";
+            s += "Temperatur:  " + nivamaler::fmt1(id(g_temp_c)) + " °C\n";
+            float bv = id(batt_v).state;
+            s += "Batteri:  " + nivamaler::fmt2(bv) + " V\n";
+            s += "Wi-Fi:  " + (wifi::global_wifi_component->is_connected() ? id(wifi_ssid).state + "  (" + id(wifi_ip).state + ")" : std::string("ikke tilkoblet")) + "\n";
+            s += "Signal:  " + nivamaler::fmt0(id(wifi_rssi).state) + " dBm\n";
+            s += "Versjon:  ${fw_version}";
+            return s;
+      - lvgl.label.update:
+          id: lbl_target_big
+          text: !lambda "return nivamaler::fmt1(id(g_target)) + \" L\";"
+      - lvgl.label.update:
+          id: lbl_tank_sel
+          text: !lambda |-
+            std::string n = id(g_tank_preset) == 0 ? "MiniUni 50" : "Egen tank";
+            return n + "  ·  " + nivamaler::fmt0(id(g_tank_max)) + " L";
+      - lvgl.label.update:
+          id: lbl_onb_tank
+          text: !lambda |-
+            std::string n = id(g_tank_preset) == 0 ? "MiniUni 50" : "Egen tank";
+            return "Valgt: " + n;
+      - lvgl.label.update:
+          id: lbl_onb_wifi
+          text: !lambda |-
+            if (wifi::global_wifi_component->is_connected())
+              return "Tilkoblet " + id(wifi_ssid).state;
+            return std::string("Venter på tilkobling …");
+      - lvgl.label.update:
+          id: lbl_wifi_state
+          text: !lambda |-
+            if (wifi::global_wifi_component->is_connected())
+              return "Tilkoblet " + id(wifi_ssid).state + "\nIP: " + id(wifi_ip).state;
+            return std::string("Ikke tilkoblet.\nKoble mobilen til nettet «Nivamaler-oppsett»\nog velg hjemmenettet ditt.");
+
+  - id: refresh_update_page
+    mode: queued
+    max_runs: 2
+    then:
+      - lvgl.label.update:
+          id: lbl_upd_versions
+          text: !lambda |-
+            std::string s = "Installert:  ${fw_version}\n";
+            auto &info = id(fw_update).update_info;
+            if (!info.latest_version.empty()) s += "Nyeste:  " + info.latest_version;
+            else s += "Nyeste:  ukjent (trykk «Se etter ny»)";
+            return s;
+      - lvgl.label.update:
+          id: lbl_upd_notes
+          text: !lambda |-
+            auto &info = id(fw_update).update_info;
+            if (id(fw_update).state == update::UPDATE_STATE_AVAILABLE)
+              return info.summary.empty() ? std::string("En ny versjon er klar.") : info.summary;
+            if (id(fw_update).state == update::UPDATE_STATE_NO_UPDATE)
+              return std::string("Du har nyeste versjon.");
+            return std::string("Måleren trenger Wi-Fi for å se etter oppdateringer.");
+      - if:
+          condition:
+            lambda: "return id(fw_update).state == update::UPDATE_STATE_AVAILABLE;"
+          then:
+            - lvgl.widget.show: btn_upd_go
+            - lvgl.widget.show: badge_new
+          else:
+            - lvgl.widget.hide: btn_upd_go
+            - lvgl.widget.hide: badge_new
+
+interval:
+  - interval: 15s
+    then:
+      - script.execute: refresh_status

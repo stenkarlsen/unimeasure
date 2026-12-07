@@ -1,0 +1,43 @@
+<!DOCTYPE html>
+<html lang="no">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Nivåmåler – installer</title>
+<script type="module" src="https://unpkg.com/esp-web-tools@10/dist/web/install-button.js?module"></script>
+<style>
+  :root { color-scheme: dark; }
+  body { margin: 0; background: #0B0D0C; color: #F2F5F0; font: 17px/1.55 system-ui, sans-serif; }
+  main { max-width: 640px; margin: 0 auto; padding: 48px 20px; }
+  h1 { font-size: 40px; line-height: 1.1; margin: 0 0 12px; }
+  p, li { color: #C9D0CB; }
+  .accent { color: #C8F031; }
+  ol { padding-left: 1.2em; }
+  esp-web-install-button button[slot="activate"] {
+    background: #C8F031; color: #0B0D0C; border: 0; border-radius: 14px;
+    padding: 16px 28px; font: 700 20px system-ui, sans-serif; cursor: pointer;
+  }
+  .note { font-size: 15px; color: #9AA39D; border-left: 3px solid #C8F031; padding-left: 12px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Nivå<span class="accent">måler</span></h1>
+  <p>Installer programvaren på skjermen (ESP32-8048S043C) rett fra nettleseren.</p>
+  <ol>
+    <li>Bruk Chrome eller Edge på en PC eller Mac.</li>
+    <li>Koble skjermen til med en USB-C-kabel som kan overføre data.</li>
+    <li>Trykk knappen under og velg porten som dukker opp.</li>
+    <li>Når installasjonen er ferdig, kan du skrive inn Wi-Fi her, eller gjøre det fra skjermen senere.</li>
+  </ol>
+  <p>
+    <esp-web-install-button manifest="firmware/manifest.json">
+      <button slot="activate">Installer</button>
+      <span slot="unsupported">Nettleseren din støtter ikke dette. Bruk Chrome eller Edge.</span>
+      <span slot="not-allowed">Siden må åpnes over https.</span>
+    </esp-web-install-button>
+  </p>
+  <p class="note">Ser du ingen port? Installer driveren for CP210x eller CH340 (USB-serie), og prøv en annen kabel.</p>
+</main>
+</body>
+</html>

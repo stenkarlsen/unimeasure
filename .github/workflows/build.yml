@@ -1,0 +1,81 @@
+name: Bygg fastvare
+
+# Hver push til main bygger fastvaren og legger den ut på GitHub Pages.
+# Versjonsnummeret står i filen VERSION. Målerne tilbyr oppdatering når
+# versjonsnummeret på nett er et annet enn det de har, så:
+#   1. endre koden
+#   2. øk tallet i VERSION (f.eks. 0.1.0 -> 0.2.0)
+#   3. commit og push til main
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Bygg
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Finn versjon og adresse
+        id: ver
+        run: |
+          version="$(tr -d ' \n\r' < VERSION)"
+          owner="${GITHUB_REPOSITORY_OWNER,,}"
+          repo="${GITHUB_REPOSITORY#*/}"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "manifest_url=https://${owner}.github.io/${repo}/firmware/manifest.json" >> "$GITHUB_OUTPUT"
+          echo "Versjon: ${version}"
+
+      - name: Bygg med ESPHome
+        id: esphome
+        uses: esphome/build-action@v8.2.0
+        with:
+          yaml-file: nivamaler.yaml
+          version: 2026.11.2
+          complete-manifest: true
+          release-summary: "Versjon ${{ steps.ver.outputs.version }}"
+          release-url: https://github.com/${{ github.repository }}/releases
+          substitutions: |
+            fw_version=${{ steps.ver.outputs.version }}
+            manifest_url=${{ steps.ver.outputs.manifest_url }}
+
+      - name: Lag nettsiden
+        run: |
+          mkdir -p site/firmware
+          cp -r static/* site/
+          cp "${{ steps.esphome.outputs.name }}"/* site/firmware/
+          ls -la site/firmware
+          cat site/firmware/manifest.json
+
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+
+  publish:
+    name: Publiser på GitHub Pages
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/configure-pages@v5
+      - id: deployment
+        uses: actions/deploy-pages@v4
