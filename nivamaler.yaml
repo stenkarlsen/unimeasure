@@ -559,13 +559,13 @@ script:
           text: !lambda "return nivamaler::fmt1(id(g_cal_next_vol));"
       - lvgl.label.update:
           id: lbl_cal_step
-          text: !lambda "return \"Steg: \" + nivamaler::fmt1(id(g_cal_step)) + \" L\";"
+          text: !lambda "return std::string(\"Steg: \") + nivamaler::fmt1(id(g_cal_step)) + \" L\";"
       - lvgl.label.update:
           id: lbl_cal_points
           text: !lambda "return nivamaler::points_text(id(g_cal_dist), id(g_cal_vol), id(g_cal_n));"
       - lvgl.label.update:
           id: lbl_cal_count
-          text: !lambda "return \"Lagrede punkter: \" + nivamaler::fmt0(id(g_cal_n));"
+          text: !lambda "return std::string(\"Lagrede punkter: \") + nivamaler::fmt0(id(g_cal_n));"
       - lvgl.label.update:
           id: lbl_cal_msg
           text: !lambda "return id(g_cal_msg);"
@@ -593,7 +593,7 @@ script:
           text: !lambda "return nivamaler::fmt1(id(g_target)) + \" L\";"
       - lvgl.label.update:
           id: lbl_live_target
-          text: !lambda "return \"Mål: \" + nivamaler::fmt1(id(g_target)) + \" L\";"
+          text: !lambda "return std::string(\"Mål: \") + nivamaler::fmt1(id(g_target)) + \" L\";"
       - lvgl.label.update:
           id: lbl_brightness
           text: !lambda "return nivamaler::fmt0(id(g_brightness)) + \" %\";"
