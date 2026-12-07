@@ -89,7 +89,9 @@ ota:
           value: !lambda "return (int) x;"
       - lvgl.label.update:
           id: lbl_upd_status
-          text: !lambda 'return "Laster ned … " + nivamaler::fmt0(x) + " %";'
+          text:
+            format: "Laster ned … %.0f %%"
+            args: [x]
     on_end:
       - lvgl.label.update:
           id: lbl_upd_status
@@ -269,10 +271,10 @@ button:
 
 globals:
   - id: g_cal_dist
-    type: nivamaler::PointArray
+    type: std::array<float, 16>
     restore_value: true
   - id: g_cal_vol
-    type: nivamaler::PointArray
+    type: std::array<float, 16>
     restore_value: true
   - id: g_cal_n
     type: int
