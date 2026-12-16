@@ -1,6 +1,6 @@
-# Skjermbildene (LVGL). Farger og oppsett følger skjermdesignet.
+# Skjermbildene (LVGL) til veggskjermen. Farger og oppsett følger skjermdesignet.
 #   bakgrunn 0x0B0D0C · kort 0x121517 · kant 0x23292C · dempet tekst 0x9AA39D
-#   aksent (lime) 0xC8F031 · rød 0xFF5D5D
+#   aksent (lime) 0xC8F031 · rød 0xFF5D5D · SG-gul 0xF7C04A
 
 font:
   - id: f_huge
@@ -8,6 +8,11 @@ font:
     size: 150
     bpp: 4
     glyphs: "0123456789,–-"
+  - id: f_big
+    file: "fonts/SpaceGrotesk-Bold.ttf"
+    size: 88
+    bpp: 4
+    glyphs: "0123456789,.°–-"
   - id: f_unit
     file: "fonts/SpaceGrotesk-Medium.ttf"
     size: 44
@@ -41,27 +46,36 @@ lvgl:
   bg_color: 0x0B0D0C
   text_color: 0xF2F5F0
 
+  # Skjermen står alltid på. Etter en stund uten trykk dempes lyset og forsiden vises.
   on_idle:
     - timeout: !lambda "return id(g_sleep_min) * 60000;"
       then:
         - if:
             condition:
-              lambda: "return !id(g_live_active) && !id(g_sampling);"
+              lambda: "return !id(g_live_active) && !id(g_sampling) && id(g_onboarded);"
             then:
               - lambda: "id(g_dimmed) = true;"
-              - lvgl.widget.hide: status_bar
-              - lvgl.page.show: p_sleep
               - light.turn_on:
                   id: backlight
-                  brightness: 12%
-    - timeout: 15min
-      then:
-        - if:
-            condition:
-              lambda: "return !id(g_live_active);"
-            then:
-              - light.turn_off: backlight
-              - lvgl.pause:
+                  brightness: !lambda "return std::min(id(g_brightness), 20) / 100.0f;"
+              # Tilbake til forsiden bare fra sider man trygt kan forlate. Midt i kalibrering,
+              # veiviseren «Nytt øl» eller en måling blir siden stående.
+              - if:
+                  condition:
+                    or:
+                      - lvgl.page.is_showing: p_level
+                      - lvgl.page.is_showing: p_settings
+                      - lvgl.page.is_showing: p_pills
+                      - lvgl.page.is_showing: p_points
+                      - lvgl.page.is_showing: p_tank
+                      - lvgl.page.is_showing: p_target
+                      - lvgl.page.is_showing: p_wifi
+                      - lvgl.page.is_showing: p_screen
+                      - lvgl.page.is_showing: p_diag
+                      - lvgl.page.is_showing: p_update
+                  then:
+                    - script.execute: refresh_dash
+                    - lvgl.page.show: p_main
 
   style_definitions:
     - id: st_page
@@ -118,8 +132,6 @@ lvgl:
       shadow_width: 0
       pressed:
         bg_color: 0x1C2124
-    label:
-      text_color: 0xF2F5F0
 
   # Statuslinjen øverst til høyre vises over alle skjermbilder.
   top_layer:
@@ -132,6 +144,7 @@ lvgl:
           width: size_content
           height: 52
           styles: st_plain
+          text_color: 0xF2F5F0
           scrollable: false
           clickable: false
           layout:
@@ -143,42 +156,264 @@ lvgl:
             pad_column: 16
           widgets:
             - label:
-                id: lbl_status_temp
-                text: "–– °C"
-                text_font: f_s
-                styles: st_muted
-            - label:
                 id: lbl_status_wifi
                 text: ""
                 text_font: montserrat_20
-            - label:
-                id: lbl_status_batt_icon
-                text: ""
-                text_font: montserrat_20
-                hidden: true
-            - label:
-                id: lbl_status_batt
-                text: "–– %"
-                text_font: f_s
-                styles: st_muted
-                hidden: true
             - label:
                 id: lbl_status_clock
                 text: "--:--"
                 text_font: f_l
 
+      # Advarsel som legger seg over alt når målehodet kobler til med lite strøm.
+      - obj:
+          id: warn_batt
+          hidden: true
+          x: 0
+          y: 0
+          width: 800
+          height: 480
+          bg_color: 0x000000
+          bg_opa: 70%
+          border_width: 0
+          radius: 0
+          pad_all: 0
+          scrollable: false
+          widgets:
+            - obj:
+                x: 140
+                y: 110
+                width: 520
+                height: 260
+                bg_color: 0x121517
+                bg_opa: cover
+                border_color: 0x5A2A2C
+                border_width: 2
+                radius: 16
+                pad_all: 24
+                scrollable: false
+                widgets:
+                  - label: { x: 0, y: 0, text: "\uF071", text_font: montserrat_28, text_color: 0xFF7A7A }
+                  - label: { x: 48, y: 0, text: "Lavt batteri i målehodet", text_font: f_l, text_color: 0xF2F5F0 }
+                  - label:
+                      id: lbl_warn_batt
+                      x: 0
+                      y: 52
+                      width: 468
+                      long_mode: wrap
+                      text: "Målehodet har lite strøm igjen. Lad det med USB-C."
+                      text_font: f_m
+                      text_line_space: 6
+                      text_color: 0xC9D0CB
+                  - button:
+                      x: 0
+                      y: 144
+                      width: 468
+                      height: 64
+                      styles: st_btn_pri
+                      on_click:
+                        - lvgl.widget.hide: warn_batt
+                      widgets:
+                        - label: { align: center, text: "OK", text_font: f_btn }
+
   pages:
-    # ================= HOVEDSKJERM =================
+    # ================= FORSIDE: GJÆRING =================
+    # Viser temperatur og SG fra RAPT Pill for karet denne skjermen hører til.
     - id: p_main
       styles: st_page
       scrollable: false
       widgets:
         - label:
-            id: lbl_status_tank
+            id: lbl_dash_title
             x: 24
-            y: 15
-            text: "MiniUni 50"
+            y: 11
+            width: 440
+            long_mode: dot
+            text: "Gjæringskar"
+            text_font: f_l
+        # Batteriet i målehodet. Vises bare mens målehodet er på.
+        - label:
+            id: lbl_dash_batt
+            x: 472
+            y: 17
+            width: 90
+            text_align: right
+            text: ""
+            text_font: montserrat_16
+            styles: st_muted
+        # To ikoner øverst, i samme stil som Wi-Fi-symbolet: dråpen åpner nivåmålingen,
+        # tannhjulet åpner innstillingene. Trykkflaten er større enn ikonet.
+        - button:
+            x: 554
+            y: 4
+            width: 52
+            height: 44
+            styles: st_plain
+            radius: 10
+            pressed:
+              bg_color: 0x23292C
+              bg_opa: cover
+            on_click:
+              - script.execute: refresh_level
+              - script.execute: refresh_head
+              - lvgl.page.show: p_level
+            widgets:
+              - label: { align: center, text: "\uF043", text_font: montserrat_20 }
+        - button:
+            x: 606
+            y: 4
+            width: 52
+            height: 44
+            styles: st_plain
+            radius: 10
+            pressed:
+              bg_color: 0x23292C
+              bg_opa: cover
+            on_click:
+              - script.execute: refresh_all
+              - lvgl.page.show: p_settings
+            widgets:
+              - label: { align: center, text: "\uF013", text_font: montserrat_20 }
+        - obj: { x: 0, y: 52, width: 800, height: 1, styles: st_divider }
+
+        - label: { x: 28, y: 64, text: "TEMPERATUR", text_font: f_s, styles: st_muted }
+        - label:
+            id: lbl_dash_temp
+            x: 24
+            y: 67
+            text: "––"
+            text_font: f_big
+        - label: { x: 320, y: 64, text: "SG", text_font: f_s, styles: st_muted }
+        - label:
+            id: lbl_dash_sg
+            x: 316
+            y: 67
+            text: "––"
+            text_font: f_big
+            text_color: 0xF7C04A
+        - obj:
+            id: box_dash_status
+            x: 604
+            y: 66
+            width: size_content
+            height: 34
+            bg_color: 0x1A1E20
+            bg_opa: cover
+            border_width: 0
+            radius: 17
+            pad_left: 14
+            pad_right: 14
+            pad_top: 0
+            pad_bottom: 0
+            scrollable: false
+            widgets:
+              - label:
+                  id: lbl_dash_status
+                  align: center
+                  text: "INGEN PILL"
+                  text_font: f_s
+                  text_color: 0x9AA39D
+        - label:
+            id: lbl_dash_pill
+            x: 606
+            y: 112
+            width: 176
+            long_mode: wrap
+            text: ""
+            text_font: f_s
+            text_line_space: 6
+            styles: st_muted
+        - label:
+            id: lbl_dash_trend
+            x: 28
+            y: 170
+            width: 560
+            long_mode: dot
+            text: ""
             text_font: f_m
+            styles: st_muted
+
+        # Graf: tidsrommet velges under Innstillinger -> Skjerm
+        - obj:
+            x: 24
+            y: 206
+            width: 752
+            height: 256
+            styles: st_card
+            pad_all: 0
+            scrollable: false
+            widgets:
+              - obj: { x: 16, y: 16, width: 10, height: 10, radius: 5, bg_color: 0xF2F5F0, bg_opa: cover, border_width: 0 }
+              - label: { x: 34, y: 10, text: "Temperatur", text_font: f_s, styles: st_muted }
+              - obj: { x: 150, y: 16, width: 10, height: 10, radius: 5, bg_color: 0xF7C04A, bg_opa: cover, border_width: 0 }
+              - label: { x: 168, y: 10, text: "SG", text_font: f_s, styles: st_muted }
+              - obj: { x: 16, y: 40, width: 720, height: 1, styles: st_divider }
+              - obj: { x: 16, y: 126, width: 720, height: 1, styles: st_divider }
+              - obj: { x: 16, y: 212, width: 720, height: 1, styles: st_divider }
+              - line:
+                  id: line_temp
+                  x: 16
+                  y: 40
+                  width: 720
+                  height: 172
+                  points:
+                    - 0, 0
+                    - 0, 0
+                  line_width: 3
+                  line_color: 0xF2F5F0
+                  line_rounded: true
+              - line:
+                  id: line_sg
+                  x: 16
+                  y: 40
+                  width: 720
+                  height: 172
+                  points:
+                    - 0, 0
+                    - 0, 0
+                  line_width: 3
+                  line_color: 0xF7C04A
+                  line_rounded: true
+              - label:
+                  id: lbl_graph_empty
+                  x: 16
+                  y: 92
+                  width: 720
+                  text_align: center
+                  text: "Grafen tegnes når Pillen har sendt en stund"
+                  text_font: f_s
+                  styles: st_muted
+              - label: { id: lbl_graph_left, x: 16, y: 224, text: "7 d siden", text_font: f_s, styles: st_muted }
+              - label: { id: lbl_graph_mid, x: 16, y: 224, width: 720, text_align: center, text: "3,5 d siden", text_font: f_s, styles: st_muted }
+              - label: { x: 16, y: 224, width: 720, text_align: right, text: "nå", text_font: f_s, styles: st_muted }
+
+    # ================= NIVÅ =================
+    - id: p_level
+      styles: st_page
+      scrollable: false
+      widgets:
+        - button:
+            x: 12
+            y: 4
+            width: 44
+            height: 44
+            styles: st_plain
+            on_click:
+              - script.execute: refresh_dash
+              - lvgl.page.show: p_main
+            widgets:
+              - label: { align: center, text: "\uF053", text_font: montserrat_20 }
+        - label:
+            id: lbl_status_tank
+            x: 64
+            y: 13
+            text: "Nivå  ·  MiniUni 50"
+            text_font: f_l
+        - label:
+            id: lbl_head
+            x: 28
+            y: 362
+            text: "Målehodet er av. Slå det på og sett det på tanken."
+            text_font: f_s
             styles: st_muted
         - obj: { x: 0, y: 52, width: 800, height: 1, styles: st_divider }
 
@@ -278,7 +513,7 @@ lvgl:
                   y: 226
                   width: 560
                   long_mode: wrap
-                  text: "Måleren vet ikke hvor mye som er i tanken før den er kalibrert. Det tar ca. 10 minutter med vann og en kjøkkenvekt eller et litermål."
+                  text: "Skjermen vet ikke hvor mye som er i tanken før målehodet er kalibrert. Det tar ca. 10 minutter med vann og en kjøkkenvekt eller et litermål."
                   text_font: f_s
                   styles: st_muted
 
@@ -361,7 +596,7 @@ lvgl:
         - label:
             align: center
             y: 100
-            text: "Måler …  hold måleren i ro"
+            text: "Måler …  la målehodet stå i ro"
             text_font: f_m
             styles: st_muted
         - button:
@@ -373,13 +608,7 @@ lvgl:
             on_click:
               - script.stop: measure
               - lambda: "id(g_sampling) = false;"
-              - if:
-                  condition:
-                    lambda: "return id(g_measure_mode) == 0;"
-                  then:
-                    - lvgl.page.show: p_main
-                  else:
-                    - lvgl.page.show: p_cal2
+              - script.execute: nav_measure_back
             widgets:
               - label: { align: center, text: "Avbryt", text_font: f_btn }
 
@@ -417,7 +646,7 @@ lvgl:
             y: 126
             width: 520
             long_mode: wrap
-            text: "Sjekk at måleren sitter på tanken"
+            text: "Sjekk at målehodet sitter på tanken"
             text_font: f_title
         - label:
             x: 246
@@ -434,7 +663,73 @@ lvgl:
             height: 68
             styles: st_btn_sec
             on_click:
-              - lvgl.page.show: p_main
+              - script.execute: nav_measure_back
+            widgets:
+              - label: { align: center, text: "Tilbake", text_font: f_btn }
+        - button:
+            x: 326
+            y: 394
+            width: 450
+            height: 68
+            styles: st_btn_pri
+            on_click:
+              - lvgl.page.show: p_measure
+              - script.execute: measure
+            widgets:
+              - label: { align: center, text: "Prøv igjen", text_font: f_btn }
+
+    # ================= FINNER IKKE MÅLEHODET =================
+    - id: p_nohead
+      styles: st_page
+      scrollable: false
+      widgets:
+        - label: { x: 24, y: 15, text: "Måling", text_font: f_m, styles: st_muted }
+        - obj: { x: 0, y: 52, width: 800, height: 1, styles: st_divider }
+        - obj:
+            x: 40
+            y: 110
+            width: 170
+            height: 170
+            radius: 85
+            bg_color: 0x1C1213
+            border_color: 0x4A2224
+            border_width: 2
+            scrollable: false
+            widgets:
+              - label:
+                  align: center
+                  text: ""
+                  text_font: montserrat_48
+                  text_color: 0xFF7A7A
+        - label:
+            x: 246
+            y: 100
+            text: "Ingen kontakt"
+            text_font: f_s
+            text_color: 0xFF7A7A
+        - label:
+            x: 246
+            y: 126
+            width: 520
+            long_mode: wrap
+            text: "Finner ikke målehodet"
+            text_font: f_title
+        - label:
+            x: 246
+            y: 222
+            width: 520
+            long_mode: wrap
+            text: "•  Slå på målehodet med knappen. Ringen i knappen skal lyse\n•  Har det stått på lenge? Slå det av og på igjen\n•  Hold det innen noen meter fra skjermen\n•  Lyser ikke ringen, må batteriet lades"
+            text_font: f_s
+            text_line_space: 8
+        - button:
+            x: 24
+            y: 394
+            width: 290
+            height: 68
+            styles: st_btn_sec
+            on_click:
+              - script.execute: nav_measure_back
             widgets:
               - label: { align: center, text: "Tilbake", text_font: f_btn }
         - button:
@@ -528,7 +823,7 @@ lvgl:
         - label:
             x: 24
             y: 326
-            text: "Fyll til linjen er full. Måleren holder seg våken så lenge Live står på."
+            text: "Fyll til linjen er full. Lyset dempes ikke så lenge Live står på."
             text_font: f_s
             styles: st_muted
         - button:
@@ -539,8 +834,8 @@ lvgl:
             styles: st_btn_pri
             on_click:
               - lambda: "id(g_live_active) = false;"
-              - script.execute: refresh_main
-              - lvgl.page.show: p_main
+              - script.execute: refresh_level
+              - lvgl.page.show: p_level
             widgets:
               - label: { align: center, text: "Stopp", text_font: f_btn }
         - button:
@@ -566,6 +861,7 @@ lvgl:
             height: 44
             styles: st_plain
             on_click:
+              - script.execute: refresh_dash
               - lvgl.page.show: p_main
             widgets:
               - label: { align: center, text: "", text_font: montserrat_20 }
@@ -631,11 +927,12 @@ lvgl:
                   grid_cell_y_align: stretch
                   styles: st_btn_sec
                   on_click:
-                    - lvgl.page.show: p_target
+                    - script.execute: refresh_pills
+                    - lvgl.page.show: p_pills
                   widgets:
-                    - label: { x: 4, y: 2, text: "", text_font: montserrat_28 }
-                    - label: { x: 4, y: 48, text: "Mål-volum", text_font: f_m }
-                    - label: { id: lbl_target, x: 4, y: 74, text: "23,0 L", text_font: f_s, styles: st_muted }
+                    - label: { x: 4, y: 2, text: "\uF293", text_font: montserrat_28 }
+                    - label: { x: 4, y: 48, text: "Øl og Pill", text_font: f_m }
+                    - label: { x: 4, y: 74, text: "Nytt øl, navn og Pill", text_font: f_s, styles: st_muted }
               - button:
                   grid_cell_row_pos: 1
                   grid_cell_column_pos: 1
@@ -658,9 +955,9 @@ lvgl:
                   on_click:
                     - lvgl.page.show: p_screen
                   widgets:
-                    - label: { x: 4, y: 2, text: "", text_font: montserrat_28 }
-                    - label: { x: 4, y: 48, text: "Skjerm og batteri", text_font: f_m }
-                    - label: { x: 4, y: 74, text: "Lys, dvale, batteri", text_font: f_s, styles: st_muted }
+                    - label: { x: 4, y: 2, text: "", text_font: montserrat_28 }
+                    - label: { x: 4, y: 48, text: "Skjerm", text_font: f_m }
+                    - label: { x: 4, y: 74, text: "Lysstyrke og demping", text_font: f_s, styles: st_muted }
               - button:
                   grid_cell_row_pos: 2
                   grid_cell_column_pos: 0
@@ -668,8 +965,6 @@ lvgl:
                   grid_cell_y_align: stretch
                   styles: st_btn_sec
                   on_click:
-                    - component.update: ultra
-                    - delay: 200ms
                     - script.execute: refresh_settings_pages
                     - lvgl.page.show: p_diag
                   widgets:
@@ -716,7 +1011,7 @@ lvgl:
                         text: "Tilbakestille alt?"
                     - lvgl.label.update:
                         id: lbl_confirm_text
-                        text: "Dette sletter kalibreringen, tankoppsettet og Wi-Fi. Måleren starter på nytt med oppstartsveiviseren."
+                        text: "Dette sletter kalibreringen, tankoppsettet, Pill-valgene og Wi-Fi. Skjermen starter på nytt med oppstartsveiviseren."
                     - lvgl.page.show: p_confirm
                   widgets:
                     - label: { x: 4, y: 2, text: "", text_font: montserrat_28, text_color: 0xFF7A7A }
@@ -752,7 +1047,7 @@ lvgl:
             y: 150
             width: 720
             long_mode: wrap
-            text: "Tøm tanken helt og sett måleren på flensen. Trykk «Mål tom tank». Så heller du på vann litt etter litt og måler et punkt hver gang. Bruk vekt (1 kg vann = 1 liter) eller et litermål."
+            text: "Tøm tanken helt, slå på målehodet og sett det på flensen. Trykk «Mål tom tank». Så heller du på vann litt etter litt og måler et punkt hver gang. Bruk vekt (1 kg vann = 1 liter) eller et litermål."
             text_font: f_m
             styles: st_muted
             text_line_space: 6
@@ -1039,7 +1334,7 @@ lvgl:
                   id(g_last_vol) = NAN;
                   global_preferences->sync();
               - script.execute: refresh_all
-              - lvgl.page.show: p_main
+              - lvgl.page.show: p_level
             widgets:
               - label: { align: center, text: "Lagre og ferdig", text_font: f_btn }
 
@@ -1361,7 +1656,7 @@ lvgl:
             x: 560
             y: 300
             width: 200
-            text: "Skann for å koble\ntil måleren"
+            text: "Skann for å koble\ntil skjermen"
             text_font: f_s
             text_align: center
             styles: st_muted
@@ -1381,7 +1676,7 @@ lvgl:
               - lvgl.page.show: p_settings
             widgets:
               - label: { align: center, text: "", text_font: montserrat_20 }
-        - label: { x: 64, y: 13, text: "Skjerm og batteri", text_font: f_l }
+        - label: { x: 64, y: 13, text: "Skjerm", text_font: f_l }
         - obj: { x: 0, y: 52, width: 800, height: 1, styles: st_divider }
 
         - label: { x: 24, y: 80, text: "Lysstyrke", text_font: f_m }
@@ -1415,8 +1710,8 @@ lvgl:
             widgets:
               - label: { align: center, text: "", text_font: montserrat_20 }
 
-        - label: { x: 24, y: 164, text: "Dvale etter", text_font: f_m }
-        - label: { x: 24, y: 192, text: "Skjermen dempes, og slås av etter 15 min", text_font: f_s, styles: st_muted }
+        - label: { x: 24, y: 164, text: "Demp lyset etter", text_font: f_m }
+        - label: { x: 24, y: 192, text: "Uten trykk. Forsiden vises hele tiden", text_font: f_s, styles: st_muted }
         - button:
             x: 420
             y: 152
@@ -1441,27 +1736,42 @@ lvgl:
             widgets:
               - label: { align: center, text: "", text_font: montserrat_20 }
 
-        - label: { x: 24, y: 248, text: "Batterivisning", text_font: f_m }
-        - label:
-            x: 24
-            y: 276
-            width: 380
-            long_mode: wrap
-            text: "Auto viser batteriet når det er koblet til. Velg Av hvis måleren går på USB-C uten batteri og viser rare tall."
-            text_font: f_s
-            styles: st_muted
+        - label: { x: 24, y: 248, text: "Grafen viser", text_font: f_m }
+        - label: { x: 24, y: 276, text: "Hvor langt tilbake grafen på forsiden går", text_font: f_s, styles: st_muted }
         - button:
-            x: 520
-            y: 240
-            width: 256
+            x: 420
+            y: 236
+            width: 90
             height: 60
             styles: st_btn_sec
             on_click:
-              - lambda: "id(g_batt_mode) = id(g_batt_mode) == 0 ? 1 : 0; global_preferences->sync();"
+              - lambda: "id(g_graph_span) = (id(g_graph_span) + nivamaler::GRAPH_SPAN_COUNT - 1) % nivamaler::GRAPH_SPAN_COUNT; global_preferences->sync();"
               - script.execute: refresh_settings_pages
-              - script.execute: refresh_status
+              - script.execute: refresh_dash
             widgets:
-              - label: { id: lbl_batt_mode, align: center, text: "Auto", text_font: f_btn }
+              - label: { align: center, text: "", text_font: montserrat_20 }
+        - label: { id: lbl_graph_span, x: 512, y: 250, width: 166, text: "1 uke", text_align: center, text_font: f_l }
+        - button:
+            x: 686
+            y: 236
+            width: 90
+            height: 60
+            styles: st_btn_sec
+            on_click:
+              - lambda: "id(g_graph_span) = (id(g_graph_span) + 1) % nivamaler::GRAPH_SPAN_COUNT; global_preferences->sync();"
+              - script.execute: refresh_settings_pages
+              - script.execute: refresh_dash
+            widgets:
+              - label: { align: center, text: "", text_font: montserrat_20 }
+
+        - label:
+            x: 24
+            y: 334
+            width: 752
+            long_mode: wrap
+            text: "Skjermen står alltid på, så du ser gjæringen med et blikk. Trykk hvor som helst for fullt lys igjen."
+            text_font: f_s
+            styles: st_muted
 
     # ================= DIAGNOSE =================
     - id: p_diag
@@ -1503,11 +1813,9 @@ lvgl:
             height: 68
             styles: st_btn_sec
             on_click:
-              - component.update: ultra
-              - delay: 250ms
               - script.execute: refresh_settings_pages
             widgets:
-              - label: { align: center, text: "Les sensorene på nytt", text_font: f_btn }
+              - label: { align: center, text: "Oppdater", text_font: f_btn }
 
     # ================= OPPDATERING =================
     - id: p_update
@@ -1695,7 +2003,7 @@ lvgl:
             y: 170
             width: 520
             long_mode: wrap
-            text: "Nivåmåler for gjæringstanker. Sett den på flensen, trykk «Mål», og se hvor mange liter som er i tanken."
+            text: "Veggskjerm for gjæringskar. Viser temperatur og SG fra RAPT Pill, og måler hvor mange liter som er i tanken med det trådløse målehodet."
             text_font: f_m
             styles: st_muted
             text_line_space: 6
@@ -1733,7 +2041,7 @@ lvgl:
             y: 120
             width: 470
             long_mode: wrap
-            text: "Valgfritt. Måleren virker uten, men Wi-Fi gir riktig klokke og oppdateringer.\n\n1  Skann koden med mobilen\n2  Velg hjemmenettet ditt og skriv passordet"
+            text: "Valgfritt. Skjermen virker uten, men Wi-Fi gir riktig klokke og oppdateringer.\n\n1  Skann koden med mobilen\n2  Velg hjemmenettet ditt og skriv passordet"
             text_font: f_m
             styles: st_muted
             text_line_space: 6
@@ -1852,39 +2160,752 @@ lvgl:
             widgets:
               - label: { align: center, text: "Start kalibrering", text_font: f_btn }
 
-    # ================= DVALE =================
-    - id: p_sleep
-      bg_color: 0x000000
-      bg_opa: cover
+    # ================= ØL OG PILL =================
+    - id: p_pills
+      styles: st_page
       scrollable: false
       widgets:
-        - obj:
-            align: center
-            y: -10
-            width: size_content
-            height: size_content
+        - button:
+            x: 12
+            y: 4
+            width: 44
+            height: 44
             styles: st_plain
+            on_click:
+              - lvgl.page.show: p_settings
+            widgets:
+              - label: { align: center, text: "\uF053", text_font: montserrat_20 }
+        - label: { x: 64, y: 13, text: "Øl og Pill", text_font: f_l }
+        - obj: { x: 0, y: 52, width: 800, height: 1, styles: st_divider }
+        - label:
+            x: 24
+            y: 66
+            text: "Trykk Velg på Pillen som ligger i dette karet."
+            text_font: f_s
+            styles: st_muted
+        - label:
+            id: lbl_pills_none
+            x: 60
+            y: 150
+            width: 680
+            long_mode: wrap
+            text_align: center
+            text: "Ingen Pill hørt ennå.\n\nSett Pillen til Bluetooth i oppsettet på Pillen, og vent noen minutter. Pillen sender bare en kort stund om gangen."
+            text_font: f_m
+            text_line_space: 6
+            styles: st_muted
+        - obj:
+            id: row_pill_0
+            x: 24
+            y: 100
+            width: 752
+            height: 58
+            styles: st_card
+            pad_all: 0
             scrollable: false
-            layout:
-              type: flex
-              flex_flow: row
-              flex_align_cross: end
-              pad_column: 12
+            hidden: true
             widgets:
               - label:
-                  id: lbl_sleep_vol
-                  text: "––"
-                  text_font: f_huge
-                  text_color: 0xB4BBB6
+                  id: lbl_pill_0
+                  x: 16
+                  y: 6
+                  text: ""
+                  text_font: f_s
+                  text_line_space: 4
+              - button:
+                  id: btn_pill_0
+                  x: 600
+                  y: 7
+                  width: 140
+                  height: 42
+                  styles: st_btn_sec
+                  radius: 12
+                  on_click:
+                    - script.execute:
+                        id: assign_pill
+                        i: 0
+                  widgets:
+                    - label: { id: lbl_btn_pill_0, align: center, text: "Velg", text_font: f_m }
+        - obj:
+            id: row_pill_1
+            x: 24
+            y: 164
+            width: 752
+            height: 58
+            styles: st_card
+            pad_all: 0
+            scrollable: false
+            hidden: true
+            widgets:
               - label:
-                  text: "L"
-                  text_font: f_unit
-                  text_color: 0x6A716C
-                  pad_bottom: 18
+                  id: lbl_pill_1
+                  x: 16
+                  y: 6
+                  text: ""
+                  text_font: f_s
+                  text_line_space: 4
+              - button:
+                  id: btn_pill_1
+                  x: 600
+                  y: 7
+                  width: 140
+                  height: 42
+                  styles: st_btn_sec
+                  radius: 12
+                  on_click:
+                    - script.execute:
+                        id: assign_pill
+                        i: 1
+                  widgets:
+                    - label: { id: lbl_btn_pill_1, align: center, text: "Velg", text_font: f_m }
+        - obj:
+            id: row_pill_2
+            x: 24
+            y: 228
+            width: 752
+            height: 58
+            styles: st_card
+            pad_all: 0
+            scrollable: false
+            hidden: true
+            widgets:
+              - label:
+                  id: lbl_pill_2
+                  x: 16
+                  y: 6
+                  text: ""
+                  text_font: f_s
+                  text_line_space: 4
+              - button:
+                  id: btn_pill_2
+                  x: 600
+                  y: 7
+                  width: 140
+                  height: 42
+                  styles: st_btn_sec
+                  radius: 12
+                  on_click:
+                    - script.execute:
+                        id: assign_pill
+                        i: 2
+                  widgets:
+                    - label: { id: lbl_btn_pill_2, align: center, text: "Velg", text_font: f_m }
+        - obj:
+            id: row_pill_3
+            x: 24
+            y: 292
+            width: 752
+            height: 58
+            styles: st_card
+            pad_all: 0
+            scrollable: false
+            hidden: true
+            widgets:
+              - label:
+                  id: lbl_pill_3
+                  x: 16
+                  y: 6
+                  text: ""
+                  text_font: f_s
+                  text_line_space: 4
+              - button:
+                  id: btn_pill_3
+                  x: 600
+                  y: 7
+                  width: 140
+                  height: 42
+                  styles: st_btn_sec
+                  radius: 12
+                  on_click:
+                    - script.execute:
+                        id: assign_pill
+                        i: 3
+                  widgets:
+                    - label: { id: lbl_btn_pill_3, align: center, text: "Velg", text_font: f_m }
+        - button:
+            x: 24
+            y: 394
+            width: 370
+            height: 68
+            styles: st_btn_sec
+            on_click:
+              - lambda: "id(g_name_mode) = 0;"
+              - lvgl.label.update:
+                  id: lbl_name_title
+                  text: "Navn på ølet"
+              - lvgl.textarea.update:
+                  id: ta_name
+                  text: !lambda "return id(txt_name).state;"
+              - lvgl.page.show: p_name
+            widgets:
+              - label:
+                  id: lbl_name
+                  align: center
+                  width: 330
+                  long_mode: dot
+                  text_align: center
+                  text: "Gi ølet et navn"
+                  text_font: f_btn
+        - button:
+            x: 406
+            y: 394
+            width: 370
+            height: 68
+            styles: st_btn_pri
+            on_click:
+              - script.execute: new_start
+            widgets:
+              - label: { align: center, text: "Nytt øl", text_font: f_btn }
+
+    # ================= BATCH FRA BREWFATHER =================
+    - id: p_bf
+      styles: st_page
+      scrollable: false
+      widgets:
+        - button:
+            x: 12
+            y: 4
+            width: 44
+            height: 44
+            styles: st_plain
+            on_click:
+              - lvgl.page.show: p_new1
+            widgets:
+              - label: { align: center, text: "\uF053", text_font: montserrat_20 }
+        - label: { x: 64, y: 13, text: "Nytt øl  ·  velg batch", text_font: f_l }
+        - obj: { x: 0, y: 52, width: 800, height: 1, styles: st_divider }
         - label:
-            align: bottom_right
-            x: -36
-            y: -26
-            text: "Trykk for å vekke"
+            id: lbl_bf_msg
+            x: 24
+            y: 62
+            width: 752
+            long_mode: wrap
+            text: "Henter batchene som gjærer …"
             text_font: f_s
-            text_color: 0x3F4542
+            styles: st_muted
+        - obj:
+            id: row_bf_0
+            x: 24
+            y: 108
+            width: 752
+            height: 48
+            styles: st_card
+            pad_all: 0
+            scrollable: false
+            hidden: true
+            widgets:
+              - label:
+                  id: lbl_bf_0
+                  x: 16
+                  y: 11
+                  width: 560
+                  long_mode: dot
+                  text: ""
+                  text_font: f_m
+              - button:
+                  id: btn_bf_0
+                  x: 600
+                  y: 4
+                  width: 140
+                  height: 38
+                  styles: st_btn_sec
+                  radius: 12
+                  on_click:
+                    - script.execute:
+                        id: bf_select
+                        i: 0
+                  widgets:
+                    - label: { id: lbl_btn_bf_0, align: center, text: "Velg", text_font: f_m }
+        - obj:
+            id: row_bf_1
+            x: 24
+            y: 162
+            width: 752
+            height: 48
+            styles: st_card
+            pad_all: 0
+            scrollable: false
+            hidden: true
+            widgets:
+              - label:
+                  id: lbl_bf_1
+                  x: 16
+                  y: 11
+                  width: 560
+                  long_mode: dot
+                  text: ""
+                  text_font: f_m
+              - button:
+                  id: btn_bf_1
+                  x: 600
+                  y: 4
+                  width: 140
+                  height: 38
+                  styles: st_btn_sec
+                  radius: 12
+                  on_click:
+                    - script.execute:
+                        id: bf_select
+                        i: 1
+                  widgets:
+                    - label: { id: lbl_btn_bf_1, align: center, text: "Velg", text_font: f_m }
+        - obj:
+            id: row_bf_2
+            x: 24
+            y: 216
+            width: 752
+            height: 48
+            styles: st_card
+            pad_all: 0
+            scrollable: false
+            hidden: true
+            widgets:
+              - label:
+                  id: lbl_bf_2
+                  x: 16
+                  y: 11
+                  width: 560
+                  long_mode: dot
+                  text: ""
+                  text_font: f_m
+              - button:
+                  id: btn_bf_2
+                  x: 600
+                  y: 4
+                  width: 140
+                  height: 38
+                  styles: st_btn_sec
+                  radius: 12
+                  on_click:
+                    - script.execute:
+                        id: bf_select
+                        i: 2
+                  widgets:
+                    - label: { id: lbl_btn_bf_2, align: center, text: "Velg", text_font: f_m }
+        - obj:
+            id: row_bf_3
+            x: 24
+            y: 270
+            width: 752
+            height: 48
+            styles: st_card
+            pad_all: 0
+            scrollable: false
+            hidden: true
+            widgets:
+              - label:
+                  id: lbl_bf_3
+                  x: 16
+                  y: 11
+                  width: 560
+                  long_mode: dot
+                  text: ""
+                  text_font: f_m
+              - button:
+                  id: btn_bf_3
+                  x: 600
+                  y: 4
+                  width: 140
+                  height: 38
+                  styles: st_btn_sec
+                  radius: 12
+                  on_click:
+                    - script.execute:
+                        id: bf_select
+                        i: 3
+                  widgets:
+                    - label: { id: lbl_btn_bf_3, align: center, text: "Velg", text_font: f_m }
+        - obj:
+            id: row_bf_4
+            x: 24
+            y: 324
+            width: 752
+            height: 48
+            styles: st_card
+            pad_all: 0
+            scrollable: false
+            hidden: true
+            widgets:
+              - label:
+                  id: lbl_bf_4
+                  x: 16
+                  y: 11
+                  width: 560
+                  long_mode: dot
+                  text: ""
+                  text_font: f_m
+              - button:
+                  id: btn_bf_4
+                  x: 600
+                  y: 4
+                  width: 140
+                  height: 38
+                  styles: st_btn_sec
+                  radius: 12
+                  on_click:
+                    - script.execute:
+                        id: bf_select
+                        i: 4
+                  widgets:
+                    - label: { id: lbl_btn_bf_4, align: center, text: "Velg", text_font: f_m }
+        - button:
+            x: 24
+            y: 394
+            width: 752
+            height: 68
+            styles: st_btn_pri
+            on_click:
+              - script.execute: bf_fetch
+            widgets:
+              - label: { align: center, text: "Hent på nytt", text_font: f_btn }
+
+    # ================= NAVN PÅ ØLET =================
+    - id: p_name
+      styles: st_page
+      scrollable: false
+      widgets:
+        - button:
+            x: 12
+            y: 4
+            width: 44
+            height: 44
+            styles: st_plain
+            on_click:
+              - script.execute: nav_name_back
+            widgets:
+              - label: { align: center, text: "\uF053", text_font: montserrat_20 }
+        - label: { id: lbl_name_title, x: 64, y: 13, text: "Navn på ølet", text_font: f_l }
+        - obj: { x: 0, y: 52, width: 800, height: 1, styles: st_divider }
+        - textarea:
+            id: ta_name
+            x: 24
+            y: 66
+            width: 560
+            height: 60
+            one_line: true
+            max_length: 26
+            placeholder_text: "F.eks. Barleywine"
+            text_font: f_l
+            text_color: 0xF2F5F0
+            bg_color: 0x121517
+            bg_opa: cover
+            border_color: 0xC8F031
+            border_width: 2
+            radius: 12
+        - button:
+            x: 596
+            y: 66
+            width: 180
+            height: 60
+            styles: st_btn_pri
+            on_click:
+              - script.execute: save_name
+            widgets:
+              - label: { id: lbl_name_save, align: center, text: "Lagre", text_font: f_btn }
+        - keyboard:
+            id: kb_name
+            x: 0
+            y: 140
+            width: 800
+            height: 340
+            textarea: ta_name
+            mode: TEXT_LOWER
+            text_font: montserrat_20
+            bg_color: 0x0B0D0C
+            bg_opa: cover
+            border_width: 0
+            pad_all: 6
+            items:
+              bg_color: 0x1C2124
+              text_color: 0xF2F5F0
+              radius: 8
+              border_width: 0
+            on_ready:
+              - script.execute: save_name
+            on_cancel:
+              - script.execute: nav_name_back
+
+    # ================= NYTT ØL 1: HVOR KOMMER ØLET FRA =================
+    - id: p_new1
+      styles: st_page
+      scrollable: false
+      widgets:
+        - button:
+            x: 12
+            y: 4
+            width: 44
+            height: 44
+            styles: st_plain
+            on_click:
+              - lvgl.page.show: p_pills
+            widgets:
+              - label: { align: center, text: "\uF053", text_font: montserrat_20 }
+        - label: { x: 64, y: 13, text: "Nytt øl", text_font: f_l }
+        - obj: { x: 0, y: 52, width: 800, height: 1, styles: st_divider }
+        - label: { x: 40, y: 84, text: "Hvor kommer ølet fra?", text_font: f_title }
+        - button:
+            x: 24
+            y: 150
+            width: 370
+            height: 150
+            styles: st_btn_sec
+            on_click:
+              - lambda: 'id(g_bf_msg) = "";'
+              - script.execute: refresh_bf
+              - lvgl.page.show: p_bf
+              - script.execute: bf_fetch
+            widgets:
+              - label: { x: 4, y: 14, text: "Hent fra Brewfather", text_font: f_l }
+              - label: { x: 4, y: 58, width: 310, long_mode: wrap, text: "Velg blant batchene som gjærer. Navn og OG følger med.", text_font: f_s, styles: st_muted }
+        - button:
+            x: 406
+            y: 150
+            width: 370
+            height: 150
+            styles: st_btn_sec
+            on_click:
+              - lambda: "id(g_name_mode) = 1; id(w_src) = 0; id(w_batch) = \"\";"
+              - lvgl.label.update:
+                  id: lbl_name_title
+                  text: "Nytt øl  ·  hva heter ølet?"
+              - lvgl.textarea.update:
+                  id: ta_name
+                  text: ""
+              - lvgl.page.show: p_name
+            widgets:
+              - label: { x: 4, y: 14, text: "Skriv inn selv", text_font: f_l }
+              - label: { x: 4, y: 58, width: 310, long_mode: wrap, text: "Navn på ølet, og OG hvis du vil se alkoholprosenten.", text_font: f_s, styles: st_muted }
+        - button:
+            x: 24
+            y: 394
+            width: 752
+            height: 68
+            styles: st_btn_sec
+            on_click:
+              - lvgl.page.show: p_pills
+            widgets:
+              - label: { align: center, text: "Avbryt", text_font: f_btn }
+
+    # ================= NYTT ØL: OG (VALGFRITT) =================
+    - id: p_new_og
+      styles: st_page
+      scrollable: false
+      widgets:
+        - button:
+            x: 12
+            y: 4
+            width: 44
+            height: 44
+            styles: st_plain
+            on_click:
+              - lvgl.page.show: p_name
+            widgets:
+              - label: { align: center, text: "\uF053", text_font: montserrat_20 }
+        - label: { x: 64, y: 13, text: "Nytt øl  ·  OG", text_font: f_l }
+        - obj: { x: 0, y: 52, width: 800, height: 1, styles: st_divider }
+        - label:
+            x: 24
+            y: 70
+            width: 752
+            long_mode: wrap
+            text: "Hva var OG? Da viser forsiden alkoholprosenten underveis. Du kan hoppe over."
+            text_font: f_m
+            styles: st_muted
+        - label:
+            id: lbl_new_og
+            x: 0
+            y: 118
+            width: 800
+            text_align: center
+            text: "1,050"
+            text_font: f_big
+            text_color: 0xF7C04A
+        - button:
+            x: 82
+            y: 250
+            width: 150
+            height: 64
+            styles: st_btn_sec
+            on_click:
+              - lambda: "id(g_og_edit) = std::min(1.200f, std::max(1.000f, id(g_og_edit) + (-0.010f)));"
+              - script.execute: refresh_new_og
+            widgets:
+              - label: { align: center, text: "−0,010", text_font: f_btn }
+        - button:
+            x: 244
+            y: 250
+            width: 150
+            height: 64
+            styles: st_btn_sec
+            on_click:
+              - lambda: "id(g_og_edit) = std::min(1.200f, std::max(1.000f, id(g_og_edit) + (-0.001f)));"
+              - script.execute: refresh_new_og
+            widgets:
+              - label: { align: center, text: "−0,001", text_font: f_btn }
+        - button:
+            x: 406
+            y: 250
+            width: 150
+            height: 64
+            styles: st_btn_sec
+            on_click:
+              - lambda: "id(g_og_edit) = std::min(1.200f, std::max(1.000f, id(g_og_edit) + (0.001f)));"
+              - script.execute: refresh_new_og
+            widgets:
+              - label: { align: center, text: "+0,001", text_font: f_btn }
+        - button:
+            x: 568
+            y: 250
+            width: 150
+            height: 64
+            styles: st_btn_sec
+            on_click:
+              - lambda: "id(g_og_edit) = std::min(1.200f, std::max(1.000f, id(g_og_edit) + (0.010f)));"
+              - script.execute: refresh_new_og
+            widgets:
+              - label: { align: center, text: "+0,010", text_font: f_btn }
+        - button:
+            x: 24
+            y: 394
+            width: 290
+            height: 68
+            styles: st_btn_sec
+            on_click:
+              - lambda: "id(w_og) = NAN;"
+              - script.execute: new_volume_step
+            widgets:
+              - label: { align: center, text: "Hopp over", text_font: f_btn }
+        - button:
+            x: 326
+            y: 394
+            width: 450
+            height: 68
+            styles: st_btn_pri
+            on_click:
+              - lambda: "id(w_og) = id(g_og_edit);"
+              - script.execute: new_volume_step
+            widgets:
+              - label: { align: center, text: "Neste", text_font: f_btn }
+
+    # ================= NYTT ØL: MENGDE (HVIS KALIBRERT) =================
+    - id: p_new_vol
+      styles: st_page
+      scrollable: false
+      widgets:
+        - button:
+            x: 12
+            y: 4
+            width: 44
+            height: 44
+            styles: st_plain
+            on_click:
+              - lvgl.page.show: p_new1
+            widgets:
+              - label: { align: center, text: "\uF053", text_font: montserrat_20 }
+        - label: { x: 64, y: 13, text: "Nytt øl  ·  mengde", text_font: f_l }
+        - obj: { x: 0, y: 52, width: 800, height: 1, styles: st_divider }
+        - label: { x: 40, y: 96, text: "Mål hvor mye som er på tanken", text_font: f_title }
+        - label:
+            x: 40
+            y: 150
+            width: 700
+            long_mode: wrap
+            text: "Slå på målehodet og sett det på flensen. Mengden vises på forsiden sammen med ølet. Du kan hoppe over og måle senere."
+            text_font: f_m
+            text_line_space: 6
+            styles: st_muted
+        - label:
+            id: lbl_new_head
+            x: 40
+            y: 270
+            text: "Målehodet er av. Slå det på og sett det på tanken."
+            text_font: f_s
+            styles: st_muted
+        - button:
+            x: 24
+            y: 394
+            width: 290
+            height: 68
+            styles: st_btn_sec
+            on_click:
+              - lambda: "id(w_vol) = NAN;"
+              - script.execute: new_summary
+            widgets:
+              - label: { align: center, text: "Hopp over", text_font: f_btn }
+        - button:
+            x: 326
+            y: 394
+            width: 450
+            height: 68
+            styles: st_btn_pri
+            on_click:
+              - lambda: "id(g_measure_mode) = 3;"
+              - lvgl.page.show: p_measure
+              - script.execute: measure
+            widgets:
+              - label: { align: center, text: "Mål nå", text_font: f_btn }
+
+    # ================= NYTT ØL: OPPSUMMERING =================
+    - id: p_new_done
+      styles: st_page
+      scrollable: false
+      widgets:
+        - button:
+            x: 12
+            y: 4
+            width: 44
+            height: 44
+            styles: st_plain
+            on_click:
+              - lvgl.page.show: p_new1
+            widgets:
+              - label: { align: center, text: "\uF053", text_font: montserrat_20 }
+        - label: { x: 64, y: 13, text: "Nytt øl  ·  klart", text_font: f_l }
+        - obj: { x: 0, y: 52, width: 800, height: 1, styles: st_divider }
+        - obj:
+            x: 24
+            y: 68
+            width: 752
+            height: 170
+            styles: st_card
+            scrollable: false
+            widgets:
+              - label:
+                  id: lbl_new_sum
+                  x: 4
+                  y: 2
+                  width: 700
+                  long_mode: wrap
+                  text: ""
+                  text_font: f_l
+                  text_line_space: 14
+        - label:
+            id: lbl_new_hint
+            x: 28
+            y: 256
+            width: 744
+            long_mode: wrap
+            text: ""
+            text_font: f_s
+            text_line_space: 6
+            styles: st_muted
+        - button:
+            x: 24
+            y: 394
+            width: 290
+            height: 68
+            styles: st_btn_sec
+            on_click:
+              - lvgl.page.show: p_pills
+            widgets:
+              - label: { align: center, text: "Avbryt", text_font: f_btn }
+        - button:
+            x: 326
+            y: 394
+            width: 450
+            height: 68
+            styles: st_btn_pri
+            on_click:
+              - script.execute: new_apply
+            widgets:
+              - label: { align: center, text: "Start nytt øl", text_font: f_btn }
