@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Nivåmåler – installer</title>
+<title>UniMeasure – installer</title>
 <script type="module" src="https://unpkg.com/esp-web-tools@10/dist/web/install-button.js?module"></script>
 <style>
   :root { color-scheme: dark; }
@@ -12,6 +12,7 @@
   h1 { font-size: 40px; line-height: 1.1; margin: 0 0 12px; }
   p, li { color: #C9D0CB; }
   .accent { color: #C8F031; }
+  h2 { font-size: 22px; margin: 36px 0 6px; }
   ol { padding-left: 1.2em; }
   esp-web-install-button button[slot="activate"] {
     background: #C8F031; color: #0B0D0C; border: 0; border-radius: 14px;
@@ -22,22 +23,35 @@
 </head>
 <body>
 <main>
-  <h1>Nivå<span class="accent">måler</span></h1>
-  <p>Installer programvaren på skjermen (ESP32-8048S043C) rett fra nettleseren.</p>
+  <h1>Uni<span class="accent">Measure</span></h1>
+  <p>Installer programvaren rett fra nettleseren. Det er to deler: veggskjermen og det trådløse målehodet.</p>
   <ol>
     <li>Bruk Chrome eller Edge på en PC eller Mac.</li>
-    <li>Koble skjermen til med en USB-C-kabel som kan overføre data.</li>
-    <li>Trykk knappen under og velg porten som dukker opp.</li>
-    <li>Når installasjonen er ferdig, kan du skrive inn Wi-Fi her, eller gjøre det fra skjermen senere.</li>
+    <li>Koble til <strong>én del om gangen</strong> med en USB-C-kabel som kan overføre data.</li>
+    <li>Trykk knappen for den delen du har koblet til, og velg porten som dukker opp.</li>
   </ol>
+
+  <h2>1 · Veggskjermen</h2>
+  <p>Skjermen ESP32-8048S043C (4,3"). Når installasjonen er ferdig, kan du skrive inn Wi-Fi her, eller gjøre det fra skjermen senere.</p>
   <p>
     <esp-web-install-button manifest="firmware/manifest.json">
-      <button slot="activate">Installer</button>
+      <button slot="activate">Installer på veggskjermen</button>
       <span slot="unsupported">Nettleseren din støtter ikke dette. Bruk Chrome eller Edge.</span>
       <span slot="not-allowed">Siden må åpnes over https.</span>
     </esp-web-install-button>
   </p>
-  <p class="note">Ser du ingen port? Installer driveren for CP210x eller CH340 (USB-serie), og prøv en annen kabel.</p>
+
+  <h2>2 · Målehodet</h2>
+  <p>Det lille ESP32-kortet (ESP32 DevKit, 30 pinner). Koble USB-C-kabelen rett i kortet, ikke i ladekontakten på boksen. Målehodet bruker ikke Wi-Fi, så hopp over hvis du blir spurt om det.</p>
+  <p>
+    <esp-web-install-button manifest="malehode/manifest.json">
+      <button slot="activate">Installer på målehodet</button>
+      <span slot="unsupported">Nettleseren din støtter ikke dette. Bruk Chrome eller Edge.</span>
+      <span slot="not-allowed">Siden må åpnes over https.</span>
+    </esp-web-install-button>
+  </p>
+
+  <p class="note">Ser du ingen port? Installer driveren for CP210x eller CH340 (USB-serie), og prøv en annen kabel. Velger du feil knapp, skjer det ingenting galt: installasjonen stopper og sier at brikken ikke passer.</p>
 </main>
 </body>
 </html>
