@@ -1,22 +1,20 @@
-# Nivåmåler for gjæringstanker (Brewtools MiniUni m.fl.)
+# UniMeasure – veggskjerm for gjæringskar (Brewtools MiniUni m.fl.)
 # Skjerm: Sunton ESP32-8048S043C (4,3", 800x480, ESP32-S3)
-# Sensorer: HC-SR04P (avstand), DS18B20 (lufttemperatur), valgfri batterimåling
 #
-# Én fil for alle: virker med og uten batteri. Wi-Fi settes opp fra skjermen
-# eller fra nettleseren ved første installasjon. Oppdateringer hentes fra
-# GitHub Pages når man trykker «Oppdater» på skjermen.
+# Skjermen henger på veggen ved ett gjæringskar og får strøm fra USB-C.
+# Har du flere kar, får hvert kar sin egen skjerm. Den har ingen sensorer selv:
+#   - RAPT Pill sender temperatur og SG over Bluetooth, og vises på forsiden.
+#   - Det trådløse målehodet (se malehode.yaml) sender avstand til væsken,
+#     og skjermen regner om til liter.
+# Wi-Fi settes opp fra skjermen eller fra nettleseren ved første installasjon.
+# Oppdateringer hentes fra GitHub Pages når man trykker «Oppdater» på skjermen.
 
 substitutions:
   name: nivamaler
-  friendly_name: Nivåmåler
+  friendly_name: UniMeasure
   # Disse to fylles inn automatisk av GitHub-byggingen.
   fw_version: "dev"
   manifest_url: "https://stenkarlsen.github.io/unimeasure/firmware/manifest.json"
-  # Pinner (se koblingsskjemaet)
-  pin_trig: GPIO17   # P4-3
-  pin_echo: GPIO18   # P4-4
-  pin_temp: GPIO11   # P2-2
-  pin_batt: GPIO12   # P2-3
   pin_backlight: GPIO2
 
 packages:
@@ -31,9 +29,17 @@ esphome:
     version: ${fw_version}
   includes:
     - nivamaler/nivamaler.h
+  on_shutdown:
+    - then:
+        - script.execute: hist_save
   on_boot:
     - priority: -100
       then:
+        # Henter grafen som ble lagret før forrige omstart.
+        - lambda: |-
+            auto &h = nivamaler::st().hist;
+            ESPPreferenceObject pref = global_preferences->make_preference(sizeof(nivamaler::History), fnv1_hash("unimeasure_history_v1"));
+            if (!pref.load(&h) || !h.valid()) h.clear();
         - light.turn_on:
             id: backlight
             brightness: !lambda "return id(g_brightness) / 100.0f;"
@@ -58,6 +64,8 @@ esp32:
       CONFIG_ESP32S3_DATA_CACHE_LINE_64B: "y"
       CONFIG_SPIRAM_FETCH_INSTRUCTIONS: "y"
       CONFIG_SPIRAM_RODATA: "y"
+      # Lar Bluetooth bruke det store ekstraminnet, så det blir nok igjen til Wi-Fi.
+      CONFIG_BT_ALLOCATION_FROM_SPIRAM_FIRST: "y"
 
 psram:
   mode: octal
@@ -72,14 +80,23 @@ logger:
   # USB-C-kontakten går via en USB-serie-brikke til UART0.
   hardware_uart: UART0
 
-# Valgfritt: gjør at Home Assistant kan finne måleren. Måleren virker uten.
+# Valgfritt: gjør at Home Assistant kan finne skjermen. Den virker uten.
 api:
   reboot_timeout: 0s
+
+# Liten nettside på skjermens IP-adresse. Her kan man lime inn Brewfather-ID
+# og skrive navn på karet fra PC eller mobil.
+web_server:
+  port: 80
+  local: true
 
 ota:
   - platform: esphome
   - platform: http_request
     on_begin:
+      - script.execute: hist_save
+      # Bluetooth-lyttingen hviler mens oppdateringen lastes ned, så Wi-Fi får radioen alene.
+      - esp32_ble_tracker.stop_scan:
       - lvgl.label.update:
           id: lbl_upd_status
           text: "Laster ned …"
@@ -101,6 +118,8 @@ ota:
           id: lbl_upd_status
           text: "Oppdateringen feilet. Prøv igjen."
       - lvgl.widget.show: btn_upd_go
+      - esp32_ble_tracker.start_scan:
+          continuous: true
 
 wifi:
   # Ingen faste Wi-Fi-opplysninger: settes opp av brukeren.
@@ -139,7 +158,60 @@ time:
     id: sntp_time
     timezone: Europe/Oslo
     on_time_sync:
+      # Første gang klokken er riktig etter oppstart: fyll inn tomrommet fra da skjermen var av.
+      - lambda: |-
+          static bool done = false;
+          if (done) return;
+          done = true;
+          auto t = id(sntp_time).now();
+          if (t.is_valid()) nivamaler::st().hist.fill_gap((uint32_t) t.timestamp);
       - script.execute: refresh_status
+      - script.execute: refresh_dash
+
+# ---------- Bluetooth: lytter etter RAPT Pill og målehodet ----------
+
+esp32_ble_tracker:
+  scan_parameters:
+    active: false   # bare lytte, aldri spørre – sparer strøm på Pillen
+  on_ble_advertise:
+    - then:
+        - lambda: |-
+            uint32_t now = millis();
+            for (const auto &md : x.get_manufacturer_datas()) {
+              if (md.uuid == decltype(md.uuid)::from_uint16(nivamaler::RAPT_COMPANY_ID)) {
+                nivamaler::PillReading r;
+                if (!nivamaler::parse_pill(md.data.data(), md.data.size(), r)) continue;
+                char addr[24];
+                x.address_str_to(addr);
+                nivamaler::store_pill(x.address_uint64(), addr, r, x.get_rssi(), now);
+              } else if (md.uuid == decltype(md.uuid)::from_uint16(nivamaler::HEAD_COMPANY_ID)) {
+                nivamaler::HeadReading h;
+                if (!nivamaler::parse_head(md.data.data(), md.data.size(), h)) continue;
+                auto &hs = nivamaler::st().head;
+                // Samme pakke sendes flere ganger. Telleren viser når det er en ny måling.
+                bool is_new = !hs.seen || h.seq != hs.r.seq || (uint32_t) (now - hs.last_ms) > 2000;
+                bool was_off = !nivamaler::head_online(now);
+                hs.last_ms = now;
+                hs.seen = true;
+                hs.rssi = x.get_rssi();
+                if (was_off) {
+                  hs.r = h;
+                  id(refresh_head).execute();
+                }
+                if (!is_new) continue;
+                hs.r = h;
+                if (h.temp_ok) id(g_temp_c) = h.temp_c;
+                if (!h.echo_ok) continue;
+                float d_cm = nivamaler::compensate_distance(h.dist_m, id(g_temp_c)) * 100.0f;
+                id(g_last_raw_cm) = d_cm;
+                if (id(g_sampling)) id(g_samples).push_back(d_cm);
+                if (id(g_live_active)) {
+                  auto &w = id(g_live_window);
+                  w.push_back(d_cm);
+                  if (w.size() > 7) w.erase(w.begin());
+                }
+              }
+            }
 
 # ---------- Maskinvare ----------
 
@@ -166,15 +238,6 @@ touchscreen:
     i2c_id: bus_touch
     on_touch:
       - if:
-          condition: lvgl.is_paused
-          then:
-            - lvgl.resume:
-            - lvgl.widget.redraw:
-            - light.turn_on:
-                id: backlight
-                brightness: !lambda "return id(g_brightness) / 100.0f;"
-            - lvgl.page.show: p_main
-      - if:
           condition:
             lambda: "return id(g_dimmed);"
           then:
@@ -182,8 +245,6 @@ touchscreen:
             - light.turn_on:
                 id: backlight
                 brightness: !lambda "return id(g_brightness) / 100.0f;"
-            - lvgl.widget.show: status_bar
-            - lvgl.page.show: p_main
 
 output:
   - platform: ledc
@@ -198,57 +259,57 @@ light:
     restore_mode: ALWAYS_ON
     default_transition_length: 300ms
 
-one_wire:
-  - platform: gpio
-    pin: ${pin_temp}
-
 sensor:
-  - platform: ultrasonic
-    id: ultra
-    trigger_pin: ${pin_trig}
-    echo_pin: ${pin_echo}
-    timeout: 2.5m
-    update_interval: never
-    internal: true
-    on_value:
-      - lambda: |-
-          if (std::isnan(x)) return;
-          float d_cm = nivamaler::compensate_distance(x, id(g_temp_c)) * 100.0f;
-          id(g_last_raw_cm) = d_cm;
-          if (id(g_sampling)) id(g_samples).push_back(d_cm);
-          if (id(g_live_active)) {
-            auto &w = id(g_live_window);
-            w.push_back(d_cm);
-            if (w.size() > 7) w.erase(w.begin());
-          }
-
-  - platform: dallas_temp
-    id: temp_air
-    name: Lufttemperatur
-    update_interval: 5s
-    on_value:
-      - lambda: |-
-          id(g_temp_c) = std::isnan(x) ? 20.0f : x;
-      - script.execute: refresh_status
-
-  - platform: adc
-    id: batt_v
-    name: Batterispenning
-    pin: ${pin_batt}
-    attenuation: 12db
-    update_interval: 5s
-    filters:
-      - multiply: 2.0   # to like motstander deler spenningen i to
-      - median:
-          window_size: 5
-          send_every: 1
-    on_value:
-      - script.execute: refresh_status
-
   - platform: wifi_signal
     id: wifi_rssi
     update_interval: 30s
     internal: true
+
+# Tekster som kan endres fra skjermen eller fra nettsiden.
+text:
+  - platform: template
+    id: txt_name
+    name: Navn på ølet
+    optimistic: true
+    restore_value: true
+    mode: text
+    max_length: 26
+    on_value:
+      - script.execute: refresh_dash
+      - script.execute: refresh_pills
+  # Valgfritt: lim inn ID-en (eller hele adressen) fra Brewfather -> Settings -> Custom Stream.
+  - platform: template
+    id: txt_bf_id
+    name: Brewfather Custom Stream-ID
+    optimistic: true
+    restore_value: true
+    mode: text
+    max_length: 100
+  # Valgfritt: brukes til å hente listen over batcher. Lages i Brewfather -> Settings -> API.
+  # Nøkkelen trenger bare rettigheten «Read Batches».
+  - platform: template
+    id: txt_bf_user
+    name: Brewfather bruker-ID
+    optimistic: true
+    restore_value: true
+    mode: text
+    max_length: 60
+  - platform: template
+    id: txt_bf_key
+    name: Brewfather API-nøkkel
+    optimistic: true
+    restore_value: true
+    mode: password
+    max_length: 120
+  # Batchen som er valgt på skjermen (Brewfather sin ID). Settes fra siden «Batch fra Brewfather».
+  - platform: template
+    id: txt_bf_batch
+    name: Valgt batch
+    internal: true
+    optimistic: true
+    restore_value: true
+    mode: text
+    max_length: 48
 
 text_sensor:
   - platform: wifi_info
@@ -304,10 +365,26 @@ globals:
     type: int
     restore_value: true
     initial_value: "2"
-  - id: g_batt_mode
-    type: int          # 0 = auto, 1 = av
+  - id: g_graph_span
+    type: int          # hvor langt tilbake grafen viser: 0 = 1 døgn, 1 = 3 døgn, 2 = 1 uke, 3 = 2 uker, 4 = hele ølet
+    restore_value: true
+    initial_value: "2"
+  - id: g_pill
+    type: uint64_t     # Bluetooth-adressen til Pillen i dette karet, 0 = ingen
     restore_value: true
     initial_value: "0"
+  - id: g_bf_og
+    type: float        # OG for ølet som står på tanken nå, NAN = ukjent
+    restore_value: true
+    initial_value: "NAN"
+  - id: g_start_epoch
+    type: uint32_t     # når dette ølet ble startet (sekunder siden 1970), 0 = ukjent
+    restore_value: true
+    initial_value: "0"
+  - id: g_fill_vol
+    type: float        # mengden som ble målt da ølet ble startet, NAN = ikke målt
+    restore_value: true
+    initial_value: "NAN"
 
   # Ikke lagret
   - id: g_temp_c
@@ -341,7 +418,7 @@ globals:
     type: float
     initial_value: "1.0"
   - id: g_measure_mode
-    type: int          # 0 = vanlig, 1 = kalibreringspunkt, 2 = tom tank
+    type: int          # 0 = vanlig, 1 = kalibreringspunkt, 2 = tom tank, 3 = mengde i «Nytt øl»
     initial_value: "0"
   - id: g_confirm_action
     type: int          # 1 = tilbakestill alt, 2 = slett punkter
@@ -351,68 +428,122 @@ globals:
     initial_value: "false"
   - id: g_cal_msg
     type: std::string
+  - id: g_bf_msg
+    type: std::string
+  # Veiviseren «Nytt øl» samler valgene her. De tas først i bruk når man trykker «Start nytt øl».
+  - id: w_src
+    type: int          # 0 = skrevet inn selv, 1 = hentet fra Brewfather
+    initial_value: "0"
+  - id: w_name
+    type: std::string
+  - id: w_batch
+    type: std::string
+  - id: w_og
+    type: float
+    initial_value: "NAN"
+  - id: w_vol
+    type: float
+    initial_value: "NAN"
+  - id: g_og_edit
+    type: float
+    initial_value: "1.050"
+  - id: g_name_mode
+    type: int          # 0 = endre navnet, 1 = navn i veiviseren
+    initial_value: "0"
 
 # ---------- Logikk ----------
 
 script:
-  # Én måling: ca. 25 ekko over 2 sekunder, median og støyfjerning.
+  # Én måling: samler det målehodet sender i 4 sekunder, tar median og fjerner støy.
   - id: measure
     mode: single
     then:
-      - lambda: |-
-          id(g_samples).clear();
-          id(g_sampling) = true;
-      - repeat:
-          count: 25
-          then:
-            - component.update: ultra
-            - delay: 80ms
-      - delay: 100ms
-      - lambda: |-
-          id(g_sampling) = false;
       - if:
           condition:
-            lambda: "return id(g_samples).size() < 5;"
+            lambda: "return !nivamaler::head_online(millis());"
           then:
-            - lvgl.page.show: p_noecho
+            - lvgl.page.show: p_nohead
           else:
             - lambda: |-
-                auto clean = nivamaler::reject_outliers(id(g_samples), 2.0f);
-                float d = nivamaler::median(clean);
-                float sd = nivamaler::stddev(clean);
-                id(g_last_raw_cm) = d;
-                id(g_last_stable) = sd < 0.4f && clean.size() >= id(g_samples).size() * 0.7f;
-                int mode = id(g_measure_mode);
-                if (mode == 0) {
-                  id(g_last_vol) = nivamaler::volume_from_distance(d, id(g_cal_dist), id(g_cal_vol), id(g_cal_n));
-                  auto t = id(sntp_time).now();
-                  id(g_last_time) = t.is_valid() ? t.strftime("%H:%M") : "";
-                } else {
-                  float v = (mode == 2) ? 0.0f : id(g_cal_next_vol);
-                  if (mode == 2) id(g_cal_n) = 0;
-                  bool ok = nivamaler::insert_point(id(g_cal_dist), id(g_cal_vol), id(g_cal_n), d, v);
-                  if (!ok) {
-                    id(g_cal_msg) = "Listen er full (16 punkter).";
-                  } else if (!nivamaler::points_consistent(id(g_cal_dist), id(g_cal_n))) {
-                    id(g_cal_msg) = "Dette punktet passer ikke med de andre. Angre og mål på nytt.";
-                  } else if (!id(g_last_stable)) {
-                    id(g_cal_msg) = "Lagret, men målingen var urolig. Vurder å måle på nytt.";
-                  } else {
-                    id(g_cal_msg) = "Lagret: " + nivamaler::fmt1(v) + " L ved " + nivamaler::fmt1(d) + " cm";
-                  }
-                  if (mode == 1) id(g_cal_next_vol) += id(g_cal_step);
-                  global_preferences->sync();
-                }
-            - script.execute: refresh_all
+                id(g_samples).clear();
+                id(g_sampling) = true;
+            - delay: 4s
+            - lambda: |-
+                id(g_sampling) = false;
+            - if:
+                condition:
+                  lambda: "return id(g_samples).size() < 4;"
+                then:
+                  - if:
+                      condition:
+                        lambda: "return nivamaler::head_online(millis());"
+                      then:
+                        - lvgl.page.show: p_noecho
+                      else:
+                        - lvgl.page.show: p_nohead
+                else:
+                  - lambda: |-
+                      auto clean = nivamaler::reject_outliers(id(g_samples), 2.0f);
+                      float d = nivamaler::median(clean);
+                      float sd = nivamaler::stddev(clean);
+                      id(g_last_raw_cm) = d;
+                      id(g_last_stable) = sd < 0.4f && clean.size() >= id(g_samples).size() * 0.7f;
+                      int mode = id(g_measure_mode);
+                      if (mode == 0 || mode == 3) {
+                        id(g_last_vol) = nivamaler::volume_from_distance(d, id(g_cal_dist), id(g_cal_vol), id(g_cal_n));
+                        auto t = id(sntp_time).now();
+                        id(g_last_time) = t.is_valid() ? t.strftime("%H:%M") : "";
+                        if (mode == 3) id(w_vol) = id(g_last_vol);
+                      } else {
+                        float v = (mode == 2) ? 0.0f : id(g_cal_next_vol);
+                        if (mode == 2) id(g_cal_n) = 0;
+                        bool ok = nivamaler::insert_point(id(g_cal_dist), id(g_cal_vol), id(g_cal_n), d, v);
+                        if (!ok) {
+                          id(g_cal_msg) = "Listen er full (16 punkter).";
+                        } else if (!nivamaler::points_consistent(id(g_cal_dist), id(g_cal_n))) {
+                          id(g_cal_msg) = "Dette punktet passer ikke med de andre. Angre og mål på nytt.";
+                        } else if (!id(g_last_stable)) {
+                          id(g_cal_msg) = "Lagret, men målingen var urolig. Vurder å måle på nytt.";
+                        } else {
+                          id(g_cal_msg) = "Lagret: " + nivamaler::fmt1(v) + " L ved " + nivamaler::fmt1(d) + " cm";
+                        }
+                        if (mode == 1) id(g_cal_next_vol) += id(g_cal_step);
+                        global_preferences->sync();
+                      }
+                  - script.execute: refresh_all
+                  - if:
+                      condition:
+                        lambda: "return id(g_measure_mode) == 3;"
+                      then:
+                        - script.execute: new_summary
+                      else:
+                        - if:
+                            condition:
+                              lambda: "return id(g_measure_mode) == 0;"
+                            then:
+                              - lvgl.page.show: p_level
+                            else:
+                              - lvgl.page.show: p_cal2
+
+  # Hvor «Avbryt» og «Tilbake» går under en måling, avhengig av hvor målingen ble startet.
+  - id: nav_measure_back
+    then:
+      - if:
+          condition:
+            lambda: "return id(g_measure_mode) == 3;"
+          then:
+            - script.execute: refresh_head
+            - lvgl.page.show: p_new_vol
+          else:
             - if:
                 condition:
                   lambda: "return id(g_measure_mode) == 0;"
                 then:
-                  - lvgl.page.show: p_main
+                  - lvgl.page.show: p_level
                 else:
                   - lvgl.page.show: p_cal2
 
-  # Kontinuerlig måling.
+  # Kontinuerlig måling. Målingene kommer av seg selv fra målehodet.
   - id: live_loop
     mode: restart
     then:
@@ -423,10 +554,10 @@ script:
           condition:
             lambda: "return id(g_live_active);"
           then:
-            - component.update: ultra
-            - delay: 200ms
+            - delay: 250ms
             - lambda: |-
-                lv_display_trigger_activity(nullptr);  // hindrer dvale under live
+                lv_display_trigger_activity(nullptr);  // hindrer demping under live
+                if (!nivamaler::head_online(millis())) id(g_live_window).clear();
             - script.execute: refresh_live
 
   - id: refresh_live
@@ -442,6 +573,7 @@ script:
       - lvgl.label.update:
           id: lbl_live_left
           text: !lambda |-
+            if (!nivamaler::head_online(millis())) return std::string("Finner ikke målehodet");
             float left = id(g_target) - id(g_last_vol);
             if (std::isnan(left)) return std::string("Ingen ekko");
             if (left <= 0.05f) return std::string("Mål nådd!");
@@ -458,18 +590,19 @@ script:
     max_runs: 3
     then:
       - script.execute: refresh_status
-      - script.execute: refresh_main
+      - script.execute: refresh_dash
+      - script.execute: refresh_level
+      - script.execute: refresh_head
       - script.execute: refresh_cal
       - script.execute: refresh_settings_pages
+      - script.execute: refresh_pills
+      - script.execute: refresh_bf
       - script.execute: refresh_update_page
 
   - id: refresh_status
     mode: queued
     max_runs: 3
     then:
-      - lvgl.label.update:
-          id: lbl_status_temp
-          text: !lambda "return nivamaler::fmt1(id(g_temp_c)) + \" °C\";"
       - lvgl.label.update:
           id: lbl_status_clock
           text: !lambda |-
@@ -480,29 +613,105 @@ script:
           text_color: !lambda "return wifi::global_wifi_component->is_connected() ? lv_color_hex(0xF2F5F0) : lv_color_hex(0x4A5257);"
       - lvgl.label.update:
           id: lbl_status_tank
-          text: !lambda "return id(g_tank_preset) == 0 ? std::string(\"MiniUni 50\") : std::string(\"Egen tank\");"
-      - lambda: |-
-          float v = id(batt_v).state;
-          bool present = id(g_batt_mode) == 0 && !std::isnan(v) && v > 2.9f && v < 4.5f;
-          int p = nivamaler::battery_percent(v);
-          const char *sym = p > 80 ? LV_SYMBOL_BATTERY_FULL : p > 55 ? LV_SYMBOL_BATTERY_3 :
-                            p > 30 ? LV_SYMBOL_BATTERY_2 : p > 10 ? LV_SYMBOL_BATTERY_1 : LV_SYMBOL_BATTERY_EMPTY;
-          lv_obj_t *icon = id(lbl_status_batt_icon);
-          lv_obj_t *txt = id(lbl_status_batt);
-          if (!present) {
-            lv_obj_add_flag(icon, LV_OBJ_FLAG_HIDDEN);
-            lv_obj_add_flag(txt, LV_OBJ_FLAG_HIDDEN);
-          } else {
-            lv_obj_remove_flag(icon, LV_OBJ_FLAG_HIDDEN);
-            lv_obj_remove_flag(txt, LV_OBJ_FLAG_HIDDEN);
-            lv_label_set_text(icon, sym);
-            lv_label_set_text(txt, (nivamaler::fmt0(p) + " %").c_str());
-            lv_color_t c = p <= 10 ? lv_color_hex(0xFF5D5D) : lv_color_hex(0x9AA39D);
-            lv_obj_set_style_text_color(icon, c, 0);
-            lv_obj_set_style_text_color(txt, c, 0);
-          }
+          text: !lambda "return id(g_tank_preset) == 0 ? std::string(\"Nivå  ·  MiniUni 50\") : std::string(\"Nivå  ·  Egen tank\");"
 
-  - id: refresh_main
+  # Forsiden: temperatur, SG, status og graf for karet denne skjermen hører til.
+  - id: refresh_dash
+    mode: queued
+    max_runs: 2
+    then:
+      - lambda: |-
+          uint32_t now = millis();
+          uint64_t mac = id(g_pill);
+          std::string title = id(txt_name).state.empty() ? std::string("Gjæringskar") : id(txt_name).state;
+          lv_label_set_text((lv_obj_t *) id(lbl_dash_title), title.c_str());
+
+          nivamaler::KarStatus status = nivamaler::kar_status(mac, now);
+          nivamaler::PillState *p = nivamaler::find_pill(mac);
+          bool fresh = p != nullptr && status != nivamaler::KAR_NO_SIGNAL && status != nivamaler::KAR_NO_PILL;
+
+          // Store tall. Gamle tall vises grått når Pillen har vært stille lenge.
+          std::string t_txt = "––", g_txt = "––";
+          if (p != nullptr) {
+            t_txt = nivamaler::fmt1(p->r.temp_c) + "°";
+            g_txt = nivamaler::fmt3(p->r.sg);
+          }
+          lv_label_set_text((lv_obj_t *) id(lbl_dash_temp), t_txt.c_str());
+          lv_label_set_text((lv_obj_t *) id(lbl_dash_sg), g_txt.c_str());
+          lv_obj_set_style_text_color((lv_obj_t *) id(lbl_dash_temp), lv_color_hex(fresh ? 0xF2F5F0 : 0x4A5257), 0);
+          lv_obj_set_style_text_color((lv_obj_t *) id(lbl_dash_sg), lv_color_hex(fresh ? 0xF7C04A : 0x4A5257), 0);
+
+          // Linjen under tallene og teksten om Pillen.
+          std::string trend, info;
+          if (status == nivamaler::KAR_NO_PILL) {
+            trend = "Ingen Pill er valgt ennå.";
+            info = "Velg Pill under\nInnstillinger";
+          } else if (p == nullptr) {
+            trend = "Venter på første signal fra Pillen.";
+            info = std::string("Pill ") + nivamaler::mac_tail(mac) + "\nikke hørt ennå";
+          } else {
+            trend = fresh ? nivamaler::trend_text(p->r) : std::string("Pillen har ikke sendt på en stund.");
+            info = std::string("Pill ") + p->name;
+            if (p->r.battery >= 0) info += "  ·  " + nivamaler::fmt0(p->r.battery) + " %";
+            info += "\nSist hørt: " + nivamaler::age_text((uint32_t) (now - p->last_ms));
+            if (fresh && !std::isnan(id(g_bf_og)) && id(g_bf_og) > 1.0f)
+              info += "\nOG " + nivamaler::fmt3(id(g_bf_og)) + "  ·  " + nivamaler::fmt1(nivamaler::abv_percent(id(g_bf_og), p->r.sg)) + " %";
+          }
+          if (status != nivamaler::KAR_NO_PILL) {
+            auto t = id(sntp_time).now();
+            if (t.is_valid() && id(g_start_epoch) > 1600000000UL && (uint32_t) t.timestamp >= id(g_start_epoch))
+              trend += "  ·  dag " + nivamaler::fmt0(((uint32_t) t.timestamp - id(g_start_epoch)) / 86400 + 1);
+            if (!std::isnan(id(g_fill_vol))) trend += "  ·  " + nivamaler::fmt1(id(g_fill_vol)) + " L";
+          }
+          lv_label_set_text((lv_obj_t *) id(lbl_dash_trend), trend.c_str());
+          lv_label_set_text((lv_obj_t *) id(lbl_dash_pill), info.c_str());
+
+          // Statusmerket.
+          uint32_t fg = 0x9AA39D, bg = 0x1A1E20;
+          if (status == nivamaler::KAR_FERMENTING) { fg = 0xC8F031; bg = 0x1E2A0A; }
+          else if (status == nivamaler::KAR_STABLE) { fg = 0xF2F5F0; bg = 0x23292C; }
+          else if (status == nivamaler::KAR_MEASURING) { fg = 0xF7C04A; bg = 0x2A2210; }
+          else if (status == nivamaler::KAR_NO_SIGNAL) { fg = 0xFF7A7A; bg = 0x241416; }
+          lv_label_set_text((lv_obj_t *) id(lbl_dash_status), nivamaler::kar_status_text(status));
+          lv_obj_set_style_text_color((lv_obj_t *) id(lbl_dash_status), lv_color_hex(fg), 0);
+          lv_obj_set_style_bg_color((lv_obj_t *) id(box_dash_status), lv_color_hex(bg), 0);
+
+          // Grafen: hvit strek = temperatur, gul strek = SG. Tidsrommet velges under Innstillinger -> Skjerm.
+          static lv_point_precise_t pts_t[nivamaler::GRAPH_MAX_POINTS];
+          static lv_point_precise_t pts_g[nivamaler::GRAPH_MAX_POINTS];
+          static int xs[nivamaler::GRAPH_MAX_POINTS];
+          static int ys[nivamaler::GRAPH_MAX_POINTS];
+          const nivamaler::History &h = nivamaler::st().hist;
+          const int W = 720, H = 172;
+          int window = nivamaler::graph_window_points(id(g_graph_span), h.count);
+          int n_t = nivamaler::build_series(h, false, window, W, H, xs, ys);
+          for (int i = 0; i < n_t; i++) {
+            pts_t[i].x = (lv_value_precise_t) xs[i];
+            pts_t[i].y = (lv_value_precise_t) ys[i];
+          }
+          int n_g = nivamaler::build_series(h, true, window, W, H, xs, ys);
+          for (int i = 0; i < n_g; i++) {
+            pts_g[i].x = (lv_value_precise_t) xs[i];
+            pts_g[i].y = (lv_value_precise_t) ys[i];
+          }
+          lv_line_set_points(id(line_temp)->obj, pts_t, (uint32_t) n_t);
+          lv_line_set_points(id(line_sg)->obj, pts_g, (uint32_t) n_g);
+          if (n_t >= 2) lv_obj_add_flag((lv_obj_t *) id(lbl_graph_empty), LV_OBJ_FLAG_HIDDEN);
+          else lv_obj_remove_flag((lv_obj_t *) id(lbl_graph_empty), LV_OBJ_FLAG_HIDDEN);
+          lv_label_set_text((lv_obj_t *) id(lbl_graph_left), nivamaler::graph_axis_text(window).c_str());
+          lv_label_set_text((lv_obj_t *) id(lbl_graph_mid), nivamaler::graph_axis_text(window / 2).c_str());
+
+  # Lagrer grafen i flash, så den overlever omstart og oppdatering.
+  - id: hist_save
+    mode: single
+    then:
+      - lambda: |-
+          ESPPreferenceObject pref = global_preferences->make_preference(sizeof(nivamaler::History), fnv1_hash("unimeasure_history_v1"));
+          pref.save(&nivamaler::st().hist);
+          global_preferences->sync();
+
+  # Nivåsiden.
+  - id: refresh_level
     mode: queued
     max_runs: 3
     then:
@@ -546,9 +755,60 @@ script:
                 value: !lambda |-
                   if (std::isnan(id(g_last_vol)) || id(g_tank_max) <= 0) return 0;
                   return (int) std::min(100.0f, id(g_last_vol) / id(g_tank_max) * 100.0f);
-            - lvgl.label.update:
-                id: lbl_sleep_vol
-                text: !lambda "return nivamaler::fmt1(id(g_last_vol));"
+
+  # Linjen som viser om målehodet er på.
+  - id: refresh_head
+    mode: queued
+    max_runs: 2
+    then:
+      - lambda: |-
+          uint32_t now = millis();
+          const auto &hs = nivamaler::st().head;
+          std::string s;
+          uint32_t color = 0x9AA39D;
+          if (nivamaler::head_online(now)) {
+            s = "Målehodet er på";
+            color = 0xC8F031;
+            if (hs.r.temp_ok) s += "  ·  " + nivamaler::fmt1(hs.r.temp_c) + " °C";
+            if (!std::isnan(hs.r.batt_v) && hs.r.batt_v > 2.9f) {
+              int pct = nivamaler::battery_percent(hs.r.batt_v);
+              s += "  ·  batteri " + nivamaler::fmt0(pct) + " %";
+              if (pct < 20) { s += " – lad snart"; color = 0xFF7A7A; }
+            }
+          } else {
+            s = "Målehodet er av. Slå det på og sett det på tanken.";
+          }
+          lv_label_set_text((lv_obj_t *) id(lbl_head), s.c_str());
+          lv_obj_set_style_text_color((lv_obj_t *) id(lbl_head), lv_color_hex(color), 0);
+          lv_label_set_text((lv_obj_t *) id(lbl_new_head), s.c_str());
+          lv_obj_set_style_text_color((lv_obj_t *) id(lbl_new_head), lv_color_hex(color), 0);
+          // Batteriprosenten ved siden av dråpen på forsiden.
+          std::string batt;
+          uint32_t batt_color = 0x9AA39D;
+          if (nivamaler::head_online(now) && !std::isnan(hs.r.batt_v) && hs.r.batt_v > 2.9f) {
+            int pct = nivamaler::battery_percent(hs.r.batt_v);
+            const char *sym = pct > 80 ? LV_SYMBOL_BATTERY_FULL : pct > 55 ? LV_SYMBOL_BATTERY_3 :
+                              pct > 30 ? LV_SYMBOL_BATTERY_2 : pct > 10 ? LV_SYMBOL_BATTERY_1 : LV_SYMBOL_BATTERY_EMPTY;
+            batt = std::string(sym) + " " + nivamaler::fmt0(pct) + " %";
+            if (pct < 20) batt_color = 0xFF7A7A;
+          }
+          lv_label_set_text((lv_obj_t *) id(lbl_dash_batt), batt.c_str());
+          lv_obj_set_style_text_color((lv_obj_t *) id(lbl_dash_batt), lv_color_hex(batt_color), 0);
+
+          // Advarsel én gang hver gang målehodet kobler til med under 20 % strøm.
+          // Den gjentas ikke før målehodet har vært stille i minst ett minutt.
+          static bool warned = false;
+          if (!hs.seen || (uint32_t) (now - hs.last_ms) > 60000) {
+            warned = false;
+          } else if (!warned && nivamaler::head_online(now) && !std::isnan(hs.r.batt_v) && hs.r.batt_v > 2.9f) {
+            warned = true;
+            int pct = nivamaler::battery_percent(hs.r.batt_v);
+            if (pct < 20) {
+              std::string w = "Målehodet har " + nivamaler::fmt0(pct) + " % strøm igjen. Lad det med USB-C når du er ferdig med å måle.";
+              lv_label_set_text((lv_obj_t *) id(lbl_warn_batt), w.c_str());
+              lv_obj_remove_flag((lv_obj_t *) id(warn_batt), LV_OBJ_FLAG_HIDDEN);
+            }
+          }
 
   - id: refresh_cal
     mode: queued
@@ -589,9 +849,6 @@ script:
           id: lbl_tank_max
           text: !lambda "return nivamaler::fmt0(id(g_tank_max)) + \" L\";"
       - lvgl.label.update:
-          id: lbl_target
-          text: !lambda "return nivamaler::fmt1(id(g_target)) + \" L\";"
-      - lvgl.label.update:
           id: lbl_live_target
           text: !lambda "return std::string(\"Mål: \") + nivamaler::fmt1(id(g_target)) + \" L\";"
       - lvgl.label.update:
@@ -601,19 +858,25 @@ script:
           id: lbl_sleep_min
           text: !lambda "return nivamaler::fmt0(id(g_sleep_min)) + \" min\";"
       - lvgl.label.update:
-          id: lbl_batt_mode
-          text: !lambda "return id(g_batt_mode) == 0 ? std::string(\"Auto\") : std::string(\"Av\");"
+          id: lbl_graph_span
+          text: !lambda "return std::string(nivamaler::graph_span_text(id(g_graph_span)));"
       - lvgl.label.update:
           id: lbl_tank_name
           text: !lambda "return id(g_tank_preset) == 0 ? std::string(\"MiniUni 50\") : std::string(\"Egen tank\");"
       - lvgl.label.update:
           id: lbl_diag
           text: !lambda |-
+            uint32_t now = millis();
+            const auto &hs = nivamaler::st().head;
+            bool on = nivamaler::head_online(now);
+            int pills = 0;
+            for (const auto &p : nivamaler::st().pills) if (p.seen) pills++;
             std::string s;
+            s += std::string("Målehode:  ") + (on ? "på  (" + nivamaler::fmt0(hs.rssi) + " dBm)" : std::string("av")) + "\n";
             s += "Rå avstand:  " + nivamaler::fmt1(id(g_last_raw_cm)) + " cm\n";
-            s += "Temperatur:  " + nivamaler::fmt1(id(g_temp_c)) + " °C\n";
-            float bv = id(batt_v).state;
-            s += "Batteri:  " + nivamaler::fmt2(bv) + " V\n";
+            s += "Temperatur:  " + (hs.seen && hs.r.temp_ok ? nivamaler::fmt1(hs.r.temp_c) + " °C" : std::string("–")) + "\n";
+            s += "Batteri i målehodet:  " + (hs.seen && !std::isnan(hs.r.batt_v) ? nivamaler::fmt2(hs.r.batt_v) + " V" : std::string("–")) + "\n";
+            s += "Piller hørt:  " + nivamaler::fmt0(pills) + "\n";
             s += "Wi-Fi:  " + (wifi::global_wifi_component->is_connected() ? id(wifi_ssid).state + "  (" + id(wifi_ip).state + ")" : std::string("ikke tilkoblet")) + "\n";
             s += "Signal:  " + nivamaler::fmt0(id(wifi_rssi).state) + " dBm\n";
             s += "Versjon:  ${fw_version}";
@@ -644,6 +907,331 @@ script:
               return "Tilkoblet " + id(wifi_ssid).state + "\nIP: " + id(wifi_ip).state;
             return std::string("Ikke tilkoblet.\nKoble mobilen til nettet «Nivamaler-oppsett»\nog velg hjemmenettet ditt.");
 
+  # Siden «Pill og navn»: Pillene som er hørt, og hvilken som ligger i dette karet.
+  - id: refresh_pills
+    mode: queued
+    max_runs: 2
+    then:
+      - lambda: |-
+          uint32_t now = millis();
+          lv_obj_t *rows[4] = {(lv_obj_t *) id(row_pill_0), (lv_obj_t *) id(row_pill_1), (lv_obj_t *) id(row_pill_2), (lv_obj_t *) id(row_pill_3)};
+          lv_obj_t *lbls[4] = {(lv_obj_t *) id(lbl_pill_0), (lv_obj_t *) id(lbl_pill_1), (lv_obj_t *) id(lbl_pill_2), (lv_obj_t *) id(lbl_pill_3)};
+          lv_obj_t *btns[4] = {(lv_obj_t *) id(btn_pill_0), (lv_obj_t *) id(btn_pill_1), (lv_obj_t *) id(btn_pill_2), (lv_obj_t *) id(btn_pill_3)};
+          lv_obj_t *btn_lbls[4] = {(lv_obj_t *) id(lbl_btn_pill_0), (lv_obj_t *) id(lbl_btn_pill_1), (lv_obj_t *) id(lbl_btn_pill_2), (lv_obj_t *) id(lbl_btn_pill_3)};
+          int shown = 0;
+          for (int i = 0; i < 4; i++) {
+            const auto &p = nivamaler::st().pills[i];
+            if (!p.seen) {
+              lv_obj_add_flag(rows[i], LV_OBJ_FLAG_HIDDEN);
+              continue;
+            }
+            shown++;
+            lv_obj_remove_flag(rows[i], LV_OBJ_FLAG_HIDDEN);
+            std::string s = std::string("Pill ") + p.name + "\n" + nivamaler::fmt1(p.r.temp_c) + " °C  ·  SG " +
+                            nivamaler::fmt3(p.r.sg) + "  ·  " + nivamaler::age_text((uint32_t) (now - p.last_ms));
+            lv_label_set_text(lbls[i], s.c_str());
+            bool sel = p.mac == id(g_pill);
+            lv_label_set_text(btn_lbls[i], sel ? "Valgt" : "Velg");
+            lv_obj_set_style_bg_color(btns[i], lv_color_hex(sel ? 0xC8F031 : 0x121517), 0);
+            lv_obj_set_style_text_color(btns[i], lv_color_hex(sel ? 0x0B0D0C : 0xF2F5F0), 0);
+            lv_obj_set_style_border_color(btns[i], lv_color_hex(sel ? 0xC8F031 : 0x2E3538), 0);
+          }
+          if (shown == 0) lv_obj_remove_flag((lv_obj_t *) id(lbl_pills_none), LV_OBJ_FLAG_HIDDEN);
+          else lv_obj_add_flag((lv_obj_t *) id(lbl_pills_none), LV_OBJ_FLAG_HIDDEN);
+
+          std::string nm = id(txt_name).state;
+          lv_label_set_text((lv_obj_t *) id(lbl_name), (nm.empty() ? std::string("Gi ølet et navn") : "Navn:  " + nm).c_str());
+
+  # Velger Pillen på linje i for dette karet. Trykk en gang til for å fjerne valget.
+  - id: assign_pill
+    mode: queued
+    max_runs: 3
+    parameters:
+      i: int
+    then:
+      - lambda: |-
+          if (i < 0 || i >= nivamaler::MAX_PILLS) return;
+          const auto &p = nivamaler::st().pills[i];
+          if (!p.seen) return;
+          id(g_pill) = (id(g_pill) == p.mac) ? 0 : p.mac;
+          nivamaler::st().hist.clear();
+          global_preferences->sync();
+      - script.execute: hist_save
+      - script.execute: refresh_pills
+      - script.execute: refresh_dash
+
+  # ---------- Batcher fra Brewfather ----------
+  # Henter batchene som står som «Fermenting», så man kan velge på skjermen.
+  - id: bf_fetch
+    mode: single
+    then:
+      - if:
+          condition:
+            lambda: "return id(txt_bf_user).state.empty() || id(txt_bf_key).state.empty();"
+          then:
+            - lambda: |-
+                nivamaler::bf().count = 0;
+                std::string ip = id(wifi_ip).state;
+                id(g_bf_msg) = "Legg inn bruker-ID og API-nøkkel fra Brewfather på skjermens nettside" +
+                               (ip.empty() ? std::string(".") : ": http://" + ip);
+            - script.execute: refresh_bf
+          else:
+            - if:
+                condition:
+                  lambda: "return !wifi::global_wifi_component->is_connected();"
+                then:
+                  - lambda: |-
+                      id(g_bf_msg) = "Skjermen er ikke på Wi-Fi. Koble til under Innstillinger og prøv igjen.";
+                  - script.execute: refresh_bf
+                else:
+                  - lambda: |-
+                      id(g_bf_msg) = "Henter batcher fra Brewfather …";
+                  - script.execute: refresh_bf
+                  - delay: 150ms
+                  # Bluetooth-lyttingen hviler mens skjermen snakker med Brewfather.
+                  - esp32_ble_tracker.stop_scan:
+                  - http_request.get:
+                      url: "https://api.brewfather.app/v2/batches?status=Fermenting&limit=5&include=measuredOg,estimatedOg"
+                      request_headers:
+                        Authorization: !lambda |-
+                          static std::string auth;
+                          auth = "Basic " + nivamaler::base64_encode(id(txt_bf_user).state + ":" + id(txt_bf_key).state);
+                          return auth.c_str();
+                      capture_response: true
+                      max_response_buffer_size: 8kB
+                      on_response:
+                        then:
+                          - lambda: |-
+                              auto &st = nivamaler::bf();
+                              st.count = 0;
+                              int code = response->status_code;
+                              if (code == 401 || code == 403) {
+                                id(g_bf_msg) = "Brewfather godtok ikke innloggingen. Sjekk bruker-ID og API-nøkkel, og at nøkkelen har «Read Batches».";
+                                return;
+                              }
+                              if (code == 429) {
+                                id(g_bf_msg) = "Brewfather ber oss vente litt. Prøv igjen om noen minutter.";
+                                return;
+                              }
+                              if (code != 200) {
+                                id(g_bf_msg) = "Brewfather svarte med feil " + nivamaler::fmt0(code) + ".";
+                                return;
+                              }
+                              JsonDocument doc = json::parse_json(body);
+                              JsonArray arr = doc.as<JsonArray>();
+                              if (arr.isNull()) {
+                                id(g_bf_msg) = "Forsto ikke svaret fra Brewfather.";
+                                return;
+                              }
+                              for (JsonObject b : arr) {
+                                if (st.count >= nivamaler::MAX_BATCHES) break;
+                                const char *bid = b["_id"] | "";
+                                const char *rname = b["recipe"]["name"] | "";
+                                const char *bname = b["name"] | "";
+                                int no = b["batchNo"] | 0;
+                                float og = b["measuredOg"] | 0.0f;
+                                if (og < 1.0f) og = b["estimatedOg"] | 0.0f;
+                                if (bid[0] == 0) continue;
+                                auto &it = st.items[st.count++];
+                                it.id = bid;
+                                it.title = (no > 0 ? "#" + nivamaler::fmt0(no) + "  " : std::string()) + (rname[0] ? rname : bname);
+                                it.og = og >= 1.0f ? og : NAN;
+                              }
+                              id(g_bf_msg) = st.count == 0 ? "Ingen batcher står som Fermenting i Brewfather."
+                                                           : "Trykk Velg på batchen som skal på denne tanken.";
+                          - script.execute: refresh_bf
+                      on_error:
+                        then:
+                          - lambda: |-
+                              nivamaler::bf().count = 0;
+                              id(g_bf_msg) = "Fikk ikke kontakt med Brewfather. Sjekk nettet og prøv igjen.";
+                          - script.execute: refresh_bf
+                  - esp32_ble_tracker.start_scan:
+                      continuous: true
+
+  # Velger batchen på linje i i veiviseren. Navn og OG hentes fra batchen.
+  - id: bf_select
+    mode: queued
+    max_runs: 3
+    parameters:
+      i: int
+    then:
+      - lambda: |-
+          auto &st = nivamaler::bf();
+          if (i < 0 || i >= st.count) return;
+          const auto &b = st.items[i];
+          id(w_src) = 1;
+          id(w_batch) = b.id;
+          id(w_name) = nivamaler::utf8_trim(b.title, 26);
+          id(w_og) = b.og;
+      - script.execute: new_volume_step
+
+  # ---------- Veiviseren «Nytt øl» ----------
+  - id: new_start
+    then:
+      - lambda: |-
+          id(w_src) = 0;
+          id(w_name) = "";
+          id(w_batch) = "";
+          id(w_og) = NAN;
+          id(w_vol) = NAN;
+          id(g_og_edit) = 1.050f;
+      - lvgl.page.show: p_new1
+
+  - id: refresh_new_og
+    then:
+      - lvgl.label.update:
+          id: lbl_new_og
+          text: !lambda "return nivamaler::fmt3(id(g_og_edit));"
+
+  # Mengden måles bare hvis tanken er kalibrert. Ellers går veiviseren rett til oppsummeringen.
+  - id: new_volume_step
+    then:
+      - if:
+          condition:
+            lambda: "return id(g_cal_n) >= 2;"
+          then:
+            - script.execute: refresh_head
+            - lvgl.page.show: p_new_vol
+          else:
+            - script.execute: new_summary
+
+  - id: new_summary
+    then:
+      - lvgl.label.update:
+          id: lbl_new_sum
+          text: !lambda |-
+            std::string s = "Øl:  " + (id(w_name).empty() ? std::string("uten navn") : id(w_name)) + "\n";
+            s += "OG:  " + (std::isnan(id(w_og)) ? std::string("ikke satt") : nivamaler::fmt3(id(w_og))) + "\n";
+            s += "Mengde:  " + (std::isnan(id(w_vol)) ? std::string(id(g_cal_n) >= 2 ? "ikke målt" : "tanken er ikke kalibrert") : nivamaler::fmt1(id(w_vol)) + " L");
+            return s;
+      - lvgl.label.update:
+          id: lbl_new_hint
+          text: !lambda |-
+            std::string s = "Grafen og dagtelleren starter på nytt. Pillen og kalibreringen beholdes.";
+            if (!id(txt_bf_id).state.empty()) s += "\nFor logg i Brewfather må du selv trykke Attach på skjermen inne på batchen der.";
+            return s;
+      - lvgl.page.show: p_new_done
+
+  # Tar valgene i bruk: nytt navn, ny OG, tom graf og dag 1.
+  - id: new_apply
+    then:
+      - lambda: |-
+          auto c1 = id(txt_name).make_call();
+          c1.set_value(nivamaler::utf8_trim(id(w_name), 26));
+          c1.perform();
+          auto c2 = id(txt_bf_batch).make_call();
+          c2.set_value(id(w_src) == 1 ? id(w_batch) : std::string());
+          c2.perform();
+          id(g_bf_og) = id(w_og);
+          id(g_fill_vol) = id(w_vol);
+          auto t = id(sntp_time).now();
+          id(g_start_epoch) = t.is_valid() ? (uint32_t) t.timestamp : 0;
+          nivamaler::st().hist.clear();
+          global_preferences->sync();
+      - script.execute: hist_save
+      - script.execute: refresh_all
+      - lvgl.page.show: p_main
+
+  - id: refresh_bf
+    mode: queued
+    max_runs: 3
+    then:
+      - lambda: |-
+          lv_obj_t *rows[5] = {(lv_obj_t *) id(row_bf_0), (lv_obj_t *) id(row_bf_1), (lv_obj_t *) id(row_bf_2), (lv_obj_t *) id(row_bf_3), (lv_obj_t *) id(row_bf_4)};
+          lv_obj_t *lbls[5] = {(lv_obj_t *) id(lbl_bf_0), (lv_obj_t *) id(lbl_bf_1), (lv_obj_t *) id(lbl_bf_2), (lv_obj_t *) id(lbl_bf_3), (lv_obj_t *) id(lbl_bf_4)};
+          lv_obj_t *btns[5] = {(lv_obj_t *) id(btn_bf_0), (lv_obj_t *) id(btn_bf_1), (lv_obj_t *) id(btn_bf_2), (lv_obj_t *) id(btn_bf_3), (lv_obj_t *) id(btn_bf_4)};
+          lv_obj_t *btn_lbls[5] = {(lv_obj_t *) id(lbl_btn_bf_0), (lv_obj_t *) id(lbl_btn_bf_1), (lv_obj_t *) id(lbl_btn_bf_2), (lv_obj_t *) id(lbl_btn_bf_3), (lv_obj_t *) id(lbl_btn_bf_4)};
+          const auto &st = nivamaler::bf();
+          for (int i = 0; i < 5; i++) {
+            if (i >= st.count) {
+              lv_obj_add_flag(rows[i], LV_OBJ_FLAG_HIDDEN);
+              continue;
+            }
+            const auto &b = st.items[i];
+            lv_obj_remove_flag(rows[i], LV_OBJ_FLAG_HIDDEN);
+            std::string t = b.title;
+            if (!std::isnan(b.og)) t += "    OG " + nivamaler::fmt3(b.og);
+            lv_label_set_text(lbls[i], t.c_str());
+            bool sel = !b.id.empty() && id(txt_bf_batch).state == b.id;
+            lv_label_set_text(btn_lbls[i], sel ? "På tanken" : "Velg");
+            lv_obj_set_style_border_color(btns[i], lv_color_hex(sel ? 0xC8F031 : 0x2E3538), 0);
+          }
+          std::string msg = id(g_bf_msg).empty() ? std::string("Trykk Hent batcher for å se batchene som gjærer.") : id(g_bf_msg);
+          lv_label_set_text((lv_obj_t *) id(lbl_bf_msg), msg.c_str());
+
+  # Lagrer navnet som er skrevet på skjermtastaturet.
+  - id: save_name
+    mode: single
+    then:
+      - lambda: |-
+          std::string v = lv_textarea_get_text((lv_obj_t *) id(ta_name));
+          while (!v.empty() && v.back() == ' ') v.pop_back();
+          v = nivamaler::utf8_trim(v, 26);
+          if (id(g_name_mode) == 1) {
+            id(w_name) = v;
+          } else {
+            auto call = id(txt_name).make_call();
+            call.set_value(v);
+            call.perform();
+          }
+      - if:
+          condition:
+            lambda: "return id(g_name_mode) == 1;"
+          then:
+            - script.execute: refresh_new_og
+            - lvgl.page.show: p_new_og
+          else:
+            - script.execute: refresh_pills
+            - script.execute: refresh_dash
+            - lvgl.page.show: p_pills
+
+  - id: nav_name_back
+    then:
+      - if:
+          condition:
+            lambda: "return id(g_name_mode) == 1;"
+          then:
+            - lvgl.page.show: p_new1
+          else:
+            - lvgl.page.show: p_pills
+
+  # Valgfritt: sender temperatur og SG til Brewfather (Custom Stream).
+  # Skjermen heter «UniMeasure-» pluss de fire siste tegnene i sin egen adresse,
+  # så flere skjermer kan sende til samme Brewfather-konto.
+  - id: bf_post
+    mode: single
+    then:
+      - if:
+          condition:
+            lambda: |-
+              if (id(txt_bf_id).state.size() < 6) return false;
+              if (!wifi::global_wifi_component->is_connected()) return false;
+              nivamaler::PillState *p = nivamaler::find_pill(id(g_pill));
+              return p != nullptr && nivamaler::is_fresh(p->seen, p->last_ms, millis(), 30 * 60 * 1000);
+          then:
+            - http_request.post:
+                url: !lambda |-
+                  std::string v = id(txt_bf_id).state;
+                  if (v.rfind("http", 0) == 0) return v;
+                  return "https://log.brewfather.net/stream?id=" + v;
+                request_headers:
+                  Content-Type: application/json
+                json: |-
+                  nivamaler::PillState *p = nivamaler::find_pill(id(g_pill));
+                  uint8_t mac[6];
+                  get_mac_address_raw(mac);
+                  char tail[8];
+                  snprintf(tail, sizeof(tail), "%02X%02X", mac[4], mac[5]);
+                  root["name"] = std::string("UniMeasure-") + tail;
+                  if (p != nullptr) {
+                    root["temp"] = std::round(p->r.temp_c * 10.0f) / 10.0f;
+                    root["temp_unit"] = "C";
+                    root["gravity"] = std::round(p->r.sg * 10000.0f) / 10000.0f;
+                    root["gravity_unit"] = "G";
+                    if (p->r.battery >= 0) root["battery"] = p->r.battery;
+                  }
+
   - id: refresh_update_page
     mode: queued
     max_runs: 2
@@ -664,7 +1252,7 @@ script:
               return info.summary.empty() ? std::string("En ny versjon er klar.") : info.summary;
             if (id(fw_update).state == update::UPDATE_STATE_NO_UPDATE)
               return std::string("Du har nyeste versjon.");
-            return std::string("Måleren trenger Wi-Fi for å se etter oppdateringer.");
+            return std::string("Skjermen trenger Wi-Fi for å se etter oppdateringer.");
       - if:
           condition:
             lambda: "return id(fw_update).state == update::UPDATE_STATE_AVAILABLE;"
@@ -676,6 +1264,47 @@ script:
             - lvgl.widget.hide: badge_new
 
 interval:
-  - interval: 15s
+  - interval: 5s
     then:
+      # Første punkt i grafen legges inn med en gang Pillen høres, så slipper man å vente.
+      - lambda: |-
+          auto &h = nivamaler::st().hist;
+          if (h.count == 0) {
+            nivamaler::PillState *p = nivamaler::find_pill(id(g_pill));
+            auto t = id(sntp_time).now();
+            if (p != nullptr && nivamaler::is_fresh(p->seen, p->last_ms, millis(), 30 * 60 * 1000))
+              h.push(p->r.temp_c, p->r.sg, t.is_valid() ? (uint32_t) t.timestamp : 0);
+          }
       - script.execute: refresh_status
+      - script.execute: refresh_dash
+      - script.execute: refresh_head
+      - if:
+          condition:
+            lvgl.page.is_showing: p_pills
+          then:
+            - script.execute: refresh_pills
+
+  # Ett punkt i grafen hvert 10. minutt. Skjermen husker 14 døgn.
+  - interval: 10min
+    startup_delay: 10min
+    then:
+      - lambda: |-
+          auto &h = nivamaler::st().hist;
+          nivamaler::PillState *p = nivamaler::find_pill(id(g_pill));
+          bool ok = p != nullptr && nivamaler::is_fresh(p->seen, p->last_ms, millis(), 30 * 60 * 1000);
+          auto t = id(sntp_time).now();
+          uint32_t epoch = t.is_valid() ? (uint32_t) t.timestamp : 0;
+          if (ok) h.push(p->r.temp_c, p->r.sg, epoch);
+          else if (h.count > 0) h.push(NAN, NAN, epoch);
+      - script.execute: refresh_dash
+
+  - interval: 60min
+    startup_delay: 60min
+    then:
+      - script.execute: hist_save
+
+  # Brewfather tar imot én måling per kvarter.
+  - interval: 16min
+    startup_delay: 2min
+    then:
+      - script.execute: bf_post

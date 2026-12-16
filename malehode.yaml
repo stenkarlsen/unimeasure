@@ -1,0 +1,127 @@
+# Trådløst målehode for UniMeasure
+# Kort: ESP32 DevKit V1 (ESP-WROOM-32), 30 pinner
+# Sensorer: HC-SR04P (avstand), DS18B20-modul (lufttemperatur), batterimåling
+#
+# Målehodet har ingen skjerm og ikke Wi-Fi. Det måler fire ganger i sekundet og
+# sender avstand, temperatur og batterispenning som små Bluetooth-pakker.
+# Veggskjermen lytter og regner om til liter.
+
+substitutions:
+  fw_version: "dev"
+  # Alle sensorpinnene står på høyre rad på kortet (se koblingsskjemaet).
+  pin_trig: GPIO17        # merket TX2 (eller D17)
+  pin_echo: GPIO16        # merket RX2 (eller D16)
+  pin_temp: GPIO23        # D23: data fra DS18B20
+  pin_temp_power: "22"    # D22: gir 3,3 V til DS18B20
+  pin_temp_ground: "21"   # D21: er minus (GND) for DS18B20
+  pin_batt: GPIO34        # D34, kun inngang: batterimåling
+
+esphome:
+  name: malehode
+  friendly_name: Målehode
+  project:
+    name: stenandre.malehode
+    version: ${fw_version}
+  includes:
+    - nivamaler/nivamaler.h
+  on_boot:
+    # Temperatursensoren bruker under 2 mA, så den får strøm rett fra to pinner.
+    # Da trengs ingen skjøter. Dette må skje før sensoren letes opp.
+    - priority: 1100
+      then:
+        - lambda: |-
+            gpio_reset_pin((gpio_num_t) ${pin_temp_ground});
+            gpio_set_direction((gpio_num_t) ${pin_temp_ground}, GPIO_MODE_OUTPUT);
+            gpio_set_level((gpio_num_t) ${pin_temp_ground}, 0);
+            gpio_reset_pin((gpio_num_t) ${pin_temp_power});
+            gpio_set_direction((gpio_num_t) ${pin_temp_power}, GPIO_MODE_OUTPUT);
+            gpio_set_level((gpio_num_t) ${pin_temp_power}, 1);
+            delay(50);
+
+esp32:
+  board: esp32dev
+  framework:
+    type: esp-idf
+
+logger:
+  level: INFO
+
+esp32_ble:
+  id: ble
+  advertising: true
+
+# Sovner av seg selv hvis det blir glemt på. Slå av og på med bryteren for å vekke det.
+deep_sleep:
+  id: sleeper
+  run_duration: 45min
+
+one_wire:
+  - platform: gpio
+    pin: ${pin_temp}
+
+globals:
+  - id: g_dist
+    type: float
+    initial_value: "NAN"
+  - id: g_temp
+    type: float
+    initial_value: "NAN"
+  - id: g_seq
+    type: int
+    initial_value: "0"
+  - id: g_low_count
+    type: int
+    initial_value: "0"
+
+sensor:
+  - platform: ultrasonic
+    id: ultra
+    trigger_pin: ${pin_trig}
+    echo_pin: ${pin_echo}
+    timeout: 2.5m
+    update_interval: never
+    internal: true
+    on_value:
+      - lambda: "id(g_dist) = x;"
+
+  - platform: dallas_temp
+    id: temp_air
+    update_interval: 5s
+    internal: true
+    on_value:
+      - lambda: "id(g_temp) = x;"
+
+  - platform: adc
+    id: batt_v
+    pin: ${pin_batt}
+    attenuation: 12db
+    update_interval: 2s
+    internal: true
+    filters:
+      - multiply: 2.0   # to like motstander deler spenningen i to
+      - median:
+          window_size: 5
+          send_every: 1
+    on_value:
+      # Beskytter batteriet: under 3,25 V i 20 sekunder -> sov.
+      - lambda: |-
+          if (x > 2.0f && x < 3.25f) id(g_low_count)++;
+          else id(g_low_count) = 0;
+      - if:
+          condition:
+            lambda: "return id(g_low_count) >= 10;"
+          then:
+            - deep_sleep.enter: sleeper
+
+interval:
+  - interval: 250ms
+    then:
+      # Send forrige måling, og start en ny.
+      - lambda: |-
+          float bv = id(batt_v).state;
+          if (std::isnan(bv) || bv < 2.0f) bv = NAN;   # uten batteri (USB på benken)
+          auto pkt = nivamaler::build_head_packet(id(g_dist), id(g_temp), bv, (uint8_t) id(g_seq));
+          id(g_seq) = (id(g_seq) + 1) & 0xFF;
+          id(g_dist) = NAN;
+          id(ble).advertising_set_manufacturer_data(pkt);
+      - component.update: ultra
