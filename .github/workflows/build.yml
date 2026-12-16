@@ -1,7 +1,8 @@
 name: Bygg fastvare
 
-# Hver push til main bygger fastvaren og legger den ut på GitHub Pages.
-# Versjonsnummeret står i filen VERSION. Målerne tilbyr oppdatering når
+# Hver push til main bygger fastvaren til veggskjermen (nivamaler.yaml) og
+# målehodet (malehode.yaml), og legger begge ut på GitHub Pages.
+# Versjonsnummeret står i filen VERSION. Skjermene tilbyr oppdatering når
 # versjonsnummeret på nett er et annet enn det de har, så:
 #   1. endre koden
 #   2. øk tallet i VERSION (f.eks. 0.1.0 -> 0.2.0)
@@ -39,7 +40,7 @@ jobs:
           echo "manifest_url=https://${owner}.github.io/${repo}/firmware/manifest.json" >> "$GITHUB_OUTPUT"
           echo "Versjon: ${version}"
 
-      - name: Bygg med ESPHome
+      - name: Bygg veggskjermen
         id: esphome
         uses: esphome/build-action@v8.2.0
         with:
@@ -52,13 +53,27 @@ jobs:
             fw_version=${{ steps.ver.outputs.version }}
             manifest_url=${{ steps.ver.outputs.manifest_url }}
 
+      - name: Bygg målehodet
+        id: head
+        uses: esphome/build-action@v8.2.0
+        with:
+          yaml-file: malehode.yaml
+          version: 2026.11.2
+          complete-manifest: true
+          release-summary: "Versjon ${{ steps.ver.outputs.version }}"
+          release-url: https://github.com/${{ github.repository }}/releases
+          substitutions: |
+            fw_version=${{ steps.ver.outputs.version }}
+
       - name: Lag nettsiden
         run: |
-          mkdir -p site/firmware
+          mkdir -p site/firmware site/malehode
           cp -r static/* site/
           cp "${{ steps.esphome.outputs.name }}"/* site/firmware/
-          ls -la site/firmware
+          cp "${{ steps.head.outputs.name }}"/* site/malehode/
+          ls -la site/firmware site/malehode
           cat site/firmware/manifest.json
+          cat site/malehode/manifest.json
 
       - uses: actions/upload-pages-artifact@v3
         with:
