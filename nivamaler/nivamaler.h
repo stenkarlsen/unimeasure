@@ -215,6 +215,61 @@ inline bool parse_pill(const uint8_t *d, size_t n, PillReading &out) {
   return true;
 }
 
+// Beskriver en Pill-pakke som ikke ble brukt. Tom tekst betyr en kjent pakke uten måling.
+inline void describe_rejected_pill(const uint8_t *d, size_t n, char *out, size_t out_size) {
+  if (n == 24 || (n == 9 && memcmp(d, "PTdPillG1", 9) == 0)) return;
+  if (n != 23) {
+    snprintf(out, out_size, "ukjent pakke, %u byte", (unsigned) n);
+    return;
+  }
+  float t = be16(d + 9) / 128.0f - 273.15f;
+  float sg = be_float(d + 11) / 1000.0f;
+  if (std::isnan(sg) || std::fabs(sg) > 99.0f) sg = 0.0f;
+  snprintf(out, out_size, "SG %.3f, %.1f °C (versjon %u)", sg, t, (unsigned) d[2]);
+}
+
+// ---------- Krasjrapport ----------
+static constexpr uint32_t CRASH_MAGIC = 0x554D4331;  // "UMC1"
+struct CrashStore {
+  uint32_t magic{0};
+  char text[636]{0};
+};
+
+// Plukker det nyttige ut av én linje fra ESPHomes krasjrapport og legger det til i out.
+// Adresselinjene («BT3: 0x42012345 ...») kortes ned til bare adressen, så alt får plass på ett bilde.
+inline void add_crash_line(std::string &out, const char *message) {
+  std::string m = message;
+  size_t p = m.find("]: ");
+  if (p != std::string::npos) m = m.substr(p + 3);
+  p = m.find('\033');
+  if (p != std::string::npos) m.resize(p);
+  while (!m.empty() && (m.back() == ' ' || m.back() == '\n' || m.back() == '\r')) m.pop_back();
+  size_t b = m.find_first_not_of(' ');
+  if (b == std::string::npos) return;
+  m = m.substr(b);
+  if (m.find("CRASH DETECTED") != std::string::npos || m.find("addr2line") != std::string::npos) return;
+  bool is_addr = (m[0] == 'B' || m[0] == 'b') && (m[1] == 'T' || m[1] == 't') && m.find("0x") != std::string::npos;
+  if (is_addr) {
+    size_t line = out.rfind('\n');
+    line = line == std::string::npos ? 0 : line + 1;
+    if (line < out.size()) out += out.compare(line, 2, "0x") == 0 ? " " : "\n";
+    out += m.substr(m.find("0x"), 10);
+    return;
+  }
+  if (m.compare(0, 11, "Captured by") == 0) m = "Fra forrige versjon";
+  p = m.find("  (");
+  if (p != std::string::npos) m.resize(p);
+  // Årsaken og «other core» får egne linjer. Resten av nøkkeltallene deler én.
+  bool own_line = m.compare(0, 6, "Reason") == 0 || m.compare(1, 9, "ther core") == 0;
+  if (own_line) {
+    if (!out.empty() && out.back() != '\n') out += "\n";
+    out += m + "\n";
+  } else {
+    if (!out.empty() && out.back() != '\n') out += "  ·  ";
+    out += m;
+  }
+}
+
 // ---------- Målehode ----------
 // Pakke etter produsentnummeret (11 byte, minste byte først):
 //   'U' 'M'  versjon  flagg  avstand_mm(2)  temp_x100(2)  batteri_mV(2)  teller
@@ -318,7 +373,11 @@ struct History {
 struct State {
   PillState pills[MAX_PILLS];
   HeadState head;
-  History hist;  // grafen for karet denne skjermen hører til
+  // Grafen for karet denne skjermen hører til. Tar 8 kB, så den bor på heapen (havner i det
+  // store ekstraminnet) og ikke i det trange internminnet som Wi-Fi og Bluetooth trenger.
+  History &hist{*new History()};
+  char pill_reject[64]{0};  // siste Pill-pakke som ble forkastet, vises under Diagnose
+  std::string crash;        // rapporten fra siste krasj, tom = ingen
 };
 
 inline State &st() {

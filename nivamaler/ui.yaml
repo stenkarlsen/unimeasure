@@ -1804,8 +1804,69 @@ lvgl:
                   width: 700
                   long_mode: wrap
                   text: ""
-                  text_font: f_m
-                  text_line_space: 10
+                  text_font: f_s
+                  text_line_space: 5
+        - button:
+            x: 24
+            y: 394
+            width: 368
+            height: 68
+            styles: st_btn_sec
+            on_click:
+              - script.execute: refresh_settings_pages
+            widgets:
+              - label: { align: center, text: "Oppdater", text_font: f_btn }
+        - button:
+            x: 408
+            y: 394
+            width: 368
+            height: 68
+            styles: st_btn_sec
+            on_click:
+              - script.execute: show_crash
+            widgets:
+              - label: { align: center, text: "Vis siste feil", text_font: f_btn }
+
+    # ================= SISTE FEIL =================
+    # Vises av seg selv når skjermen har startet på nytt etter en feil.
+    - id: p_crash
+      styles: st_page
+      scrollable: false
+      widgets:
+        - label: { x: 24, y: 13, text: "Siste feil", text_font: f_l }
+        - obj: { x: 0, y: 52, width: 800, height: 1, styles: st_divider }
+        - label:
+            x: 24
+            y: 64
+            width: 752
+            long_mode: wrap
+            text: "Skjermen startet på nytt etter en feil. Ta et bilde av denne siden og send det til den som hjelper deg med skjermen."
+            text_font: f_s
+            styles: st_muted
+        - obj:
+            x: 24
+            y: 110
+            width: 752
+            height: 246
+            styles: st_card
+            pad_all: 10
+            widgets:
+              - label:
+                  id: lbl_crash
+                  x: 0
+                  y: 0
+                  width: 716
+                  long_mode: wrap
+                  text: ""
+                  text_font: f_s
+                  text_line_space: 3
+        - label:
+            id: lbl_crash_info
+            x: 24
+            y: 362
+            text: ""
+            text_font: f_s
+            styles: st_muted
         - button:
             x: 24
             y: 394
@@ -1813,9 +1874,9 @@ lvgl:
             height: 68
             styles: st_btn_sec
             on_click:
-              - script.execute: refresh_settings_pages
+              - lvgl.page.show: p_main
             widgets:
-              - label: { align: center, text: "Oppdater", text_font: f_btn }
+              - label: { align: center, text: "Til forsiden", text_font: f_btn }
 
     # ================= OPPDATERING =================
     - id: p_update
