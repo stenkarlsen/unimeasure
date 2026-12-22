@@ -53,6 +53,21 @@ jobs:
             fw_version=${{ steps.ver.outputs.version }}
             manifest_url=${{ steps.ver.outputs.manifest_url }}
 
+      # Trengs for å gjøre adressene i en krasjrapport om til funksjonsnavn. Må høre til samme bygg.
+      - name: Ta vare på symbolfilen til veggskjermen
+        continue-on-error: true
+        run: |
+          mkdir -p symboler
+          elf="$(sudo find "$GITHUB_WORKSPACE" -name firmware.elf -path '*nivamaler*' | head -1)"
+          if [ -n "$elf" ]; then sudo cp "$elf" symboler/nivamaler-${{ steps.ver.outputs.version }}.elf; sudo chmod a+r symboler/*; fi
+
+      - uses: actions/upload-artifact@v4
+        continue-on-error: true
+        with:
+          name: symboler-${{ steps.ver.outputs.version }}
+          path: symboler/
+          if-no-files-found: warn
+
       - name: Bygg målehodet
         id: head
         uses: esphome/build-action@v8.2.0
