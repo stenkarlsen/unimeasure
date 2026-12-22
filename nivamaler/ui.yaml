@@ -290,6 +290,14 @@ lvgl:
             text: "––"
             text_font: f_big
             text_color: 0xF7C04A
+        - label:
+            id: lbl_dash_sg_note
+            x: 320
+            y: 104
+            hidden: true
+            text: "Ikke i væske"
+            text_font: f_l
+            text_color: 0xF7C04A
         - obj:
             id: box_dash_status
             x: 604
@@ -1836,6 +1844,7 @@ lvgl:
         - label: { x: 24, y: 13, text: "Siste feil", text_font: f_l }
         - obj: { x: 0, y: 52, width: 800, height: 1, styles: st_divider }
         - label:
+            id: lbl_crash_intro
             x: 24
             y: 64
             width: 752
@@ -2251,7 +2260,7 @@ lvgl:
             width: 680
             long_mode: wrap
             text_align: center
-            text: "Ingen Pill hørt ennå.\n\nPillen må stå på Bluetooth. Den sover mellom sendingene, og når den ligger flatt. Ha den i væske eller hold den stående, og vent til den sender igjen."
+            text: "Ingen Pill hørt ennå.\n\nPillen må stå på Bluetooth. Den sover mellom sendingene, og når den ligger flatt. Legg den i væske så den flyter fritt, og vent til den sender igjen."
             text_font: f_m
             text_line_space: 6
             styles: st_muted

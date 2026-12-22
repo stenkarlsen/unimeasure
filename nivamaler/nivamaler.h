@@ -184,48 +184,76 @@ inline float be_float(const uint8_t *p) {
 }
 
 // ---------- RAPT Pill ----------
-// Formatet er dokumentert i det åpne prosjektet rapt-ble. Dataene etter
-// produsentnummeret er 23 byte: "PT", versjon, ... temperatur, SG, batteri.
+// Vanlig måling er dokumentert i det åpne prosjektet rapt-ble: 23 byte etter produsentnummeret,
+// "PT", versjon, ... temperatur, SG, batteri.
+// Fastvare 2.0 (fra oktober 2026) sender i tillegg en pakke på 24 byte, type 0xB7, flere ganger i
+// minuttet når Pillen er våken eller lader. Den er ikke offisielt dokumentert. Oppsettet er hentet
+// fra sbaird123/rapt-brewing-hacs og sairon/rapt-ble#35, som er kommet fram til det samme.
 struct PillReading {
   float temp_c{NAN};
-  float sg{NAN};
+  float sg{NAN};        // NAN når SG ikke gir mening, typisk fordi Pillen ikke flyter i væske
+  float sg_raw{NAN};    // det Pillen faktisk sendte
   float velocity{NAN};  // SG-poeng per døgn, negativ når SG faller
   bool velocity_valid{false};
   int battery{-1};
+  float tilt{NAN};      // grader fra loddrett: 0 = står rett opp, 90 = ligger flatt, 180 = på hodet
+  bool extra{false};    // fra 24-bytepakken, som ikke følger det valgte intervallet
 };
 
-inline bool parse_pill(const uint8_t *d, size_t n, PillReading &out) {
-  if (n != 23 || d[0] != 'P' || d[1] != 'T') return false;
-  uint8_t ver = d[2];
-  if (ver < 1) return false;
-  out.velocity_valid = false;
-  out.velocity = NAN;
-  if (ver >= 2) {
-    out.velocity_valid = d[4] != 0;
-    out.velocity = be_float(d + 5);
+// Pillen regner ut SG fra hvor mye den heller. Ligger den ikke i væske, blir tallet meningsløst,
+// men temperaturen er fortsatt riktig. Derfor forkastes bare SG, ikke hele målingen.
+inline void set_pill_sg(PillReading &out, float sg) {
+  out.sg_raw = sg;
+  bool ok = !std::isnan(sg) && sg >= 0.9f && sg <= 1.2f;
+  out.sg = ok ? sg : NAN;
+  if (!ok) {
+    out.velocity_valid = false;
+    out.velocity = NAN;
   }
-  out.temp_c = be16(d + 9) / 128.0f - 273.15f;
-  out.sg = be_float(d + 11) / 1000.0f;
-  out.battery = (int) std::lround((int16_t) be16(d + 21) / 256.0f);
-  if (out.battery < 0) out.battery = 0;
-  if (out.battery > 100) out.battery = 100;
-  // Enkle rimelighetssjekker, så støy ikke havner på skjermen.
-  if (std::isnan(out.temp_c) || out.temp_c < -20.0f || out.temp_c > 110.0f) return false;
-  if (std::isnan(out.sg) || out.sg < 0.9f || out.sg > 1.2f) return false;
-  return true;
+}
+
+// Lengderetningen til Pillen er x-aksen. Flytende i vann heller den rundt 30 grader, i vørter mer.
+inline float pill_tilt(float x, float y, float z) {
+  float len = std::sqrt(x * x + y * y + z * z);
+  if (len < 1.0f) return NAN;
+  return std::acos(std::max(-1.0f, std::min(1.0f, x / len))) * 57.29578f;
+}
+
+inline bool parse_pill(const uint8_t *d, size_t n, PillReading &out) {
+  out = PillReading{};
+  if (n < 3 || d[0] != 'P' || d[1] != 'T') return false;
+  if (n == 24 && d[2] == 0xB7) {
+    uint16_t sg = be16(d + 10);
+    int16_t temp = (int16_t) be16(d + 14);
+    uint16_t batt = be16(d + 16);
+    uint16_t tilt = be16(d + 12);
+    if (sg == 0xFFFF || temp == INT16_MIN) return false;  // pakke uten måling
+    out.extra = true;
+    if (tilt <= 18000) out.tilt = tilt / 100.0f;
+    out.temp_c = temp / 100.0f;
+    if (batt <= 10000) out.battery = (int) std::lround(batt / 100.0f);
+    set_pill_sg(out, sg / 10000.0f);
+  } else if (n == 23 && d[2] >= 1) {
+    if (d[2] >= 2) {
+      out.velocity_valid = d[4] != 0;
+      out.velocity = be_float(d + 5);
+    }
+    out.temp_c = be16(d + 9) / 128.0f - 273.15f;
+    out.battery = std::min(100, std::max(0, (int) std::lround((int16_t) be16(d + 21) / 256.0f)));
+    out.tilt = pill_tilt((int16_t) be16(d + 15), (int16_t) be16(d + 17), (int16_t) be16(d + 19));
+    set_pill_sg(out, be_float(d + 11) / 1000.0f);
+  } else {
+    return false;
+  }
+  // Rimelighetssjekk, så støy ikke havner på skjermen.
+  return !std::isnan(out.temp_c) && out.temp_c >= -20.0f && out.temp_c <= 110.0f;
 }
 
 // Beskriver en Pill-pakke som ikke ble brukt. Tom tekst betyr en kjent pakke uten måling.
 inline void describe_rejected_pill(const uint8_t *d, size_t n, char *out, size_t out_size) {
-  if (n == 24 || (n == 9 && memcmp(d, "PTdPillG1", 9) == 0)) return;
-  if (n != 23) {
-    snprintf(out, out_size, "ukjent pakke, %u byte", (unsigned) n);
-    return;
-  }
-  float t = be16(d + 9) / 128.0f - 273.15f;
-  float sg = be_float(d + 11) / 1000.0f;
-  if (std::isnan(sg) || std::fabs(sg) > 99.0f) sg = 0.0f;
-  snprintf(out, out_size, "SG %.3f, %.1f °C (versjon %u)", sg, t, (unsigned) d[2]);
+  if (n == 9 && memcmp(d, "PTdPillG1", 9) == 0) return;
+  if (n == 24 && d[2] == 0xB7) return;
+  snprintf(out, out_size, "ukjent pakke, %u byte, type %02X", (unsigned) n, n > 2 ? (unsigned) d[2] : 0u);
 }
 
 // ---------- Krasjrapport ----------
@@ -326,6 +354,8 @@ struct PillState {
   uint32_t restored_epoch{0};  // når den lagrede målingen ble mottatt, 0 = ukjent
   uint16_t gaps_s[4]{0};       // tiden mellom de siste sendingene
   uint8_t gap_next{0};
+  uint32_t last_regular_ms{0};  // siste vanlige måling, altså ikke 24-bytepakken
+  bool has_regular{false};
 
   // Hvor ofte Pillen sender, i sekunder. 0 = ikke lært ennå. En sending skjermen gikk glipp av gir
   // dobbel tid, derfor brukes den korteste.
@@ -367,9 +397,11 @@ struct History {
   uint16_t sg[HISTORY_POINTS];   // SG x 10000, 0 = mangler
 
   void push(float t, float g, uint32_t epoch = 0) {
-    bool ok = !std::isnan(t) && !std::isnan(g);
-    temp[next] = ok ? (int16_t) std::lround(t * 100.0f) : 0;
-    sg[next] = ok ? (uint16_t) std::lround(g * 10000.0f) : 0;
+    // 0 betyr «ingen verdi». SG kan mangle selv om temperaturen er der.
+    int16_t tv = std::isnan(t) ? 0 : (int16_t) std::lround(t * 100.0f);
+    if (!std::isnan(t) && tv == 0) tv = 1;  // nøyaktig 0,00 °C
+    temp[next] = tv;
+    sg[next] = std::isnan(g) ? 0 : (uint16_t) std::lround(g * 10000.0f);
     next = (next + 1) % HISTORY_POINTS;
     if (count < HISTORY_POINTS) count++;
     if (epoch != 0) last_epoch = epoch;
@@ -401,6 +433,7 @@ struct State {
   // Grafen for karet denne skjermen hører til. Tar 8 kB, så den bor på heapen (havner i det
   // store ekstraminnet) og ikke i det trange internminnet som Wi-Fi og Bluetooth trenger.
   History &hist{*new History()};
+  uint32_t ble_packets{0};  // alt som er hørt på Bluetooth siden oppstart, vises under Diagnose
   char pill_reject[64]{0};  // siste Pill-pakke som ble forkastet, vises under Diagnose
   std::string crash;        // rapporten fra siste krasj, tom = ingen
 };
@@ -434,22 +467,33 @@ inline void store_pill(uint64_t mac, const char *addr, const PillReading &r, int
     for (auto &p : st().pills)
       if ((uint32_t) (now_ms - p.last_ms) > (uint32_t) (now_ms - slot->last_ms)) slot = &p;
   }
-  if (!known) {
-    *slot = PillState{};
-  } else if (!slot->restored) {
-    // Pillen sender samme måling flere ganger på rad. Først etter en pause er det en ny sending.
-    uint32_t gap = (now_ms - slot->last_ms) / 1000;
-    if (gap >= 45 && gap <= 3 * 3600) {
-      slot->gaps_s[slot->gap_next] = (uint16_t) gap;
-      slot->gap_next = (slot->gap_next + 1) % 4;
+  if (!known) *slot = PillState{};
+  PillReading reading = r;
+  if (r.extra) {
+    // 24-bytepakken mangler trend og noen ganger batteri. Behold det vi vet fra før.
+    if (!std::isnan(r.sg)) {
+      reading.velocity = slot->r.velocity;
+      reading.velocity_valid = slot->r.velocity_valid;
     }
+    if (r.battery < 0) reading.battery = slot->r.battery;
+  } else {
+    if (slot->has_regular) {
+      // Pillen sender samme måling flere ganger på rad. Først etter en pause er det en ny sending.
+      uint32_t gap = (now_ms - slot->last_regular_ms) / 1000;
+      if (gap >= 45 && gap <= 3 * 3600) {
+        slot->gaps_s[slot->gap_next] = (uint16_t) gap;
+        slot->gap_next = (slot->gap_next + 1) % 4;
+      }
+    }
+    slot->last_regular_ms = now_ms;
+    slot->has_regular = true;
   }
   slot->restored = false;
   slot->mac = mac;
   size_t len = addr ? strlen(addr) : 0;
   const char *tail = len >= 5 ? addr + len - 5 : (addr ? addr : "");
   snprintf(slot->name, sizeof(slot->name), "%s", tail);
-  slot->r = r;
+  slot->r = reading;
   slot->rssi = rssi;
   slot->last_ms = now_ms;
   slot->seen = true;
@@ -479,7 +523,7 @@ inline SavedPill pack_pill(const PillState &p, uint32_t epoch) {
 // Legger den lagrede målingen tilbake etter en omstart. Den vises i grått til Pillen høres igjen.
 inline bool restore_pill(const SavedPill &s, uint64_t selected) {
   if (s.magic != SAVED_PILL_MAGIC || s.mac == 0 || s.mac != selected || find_pill(s.mac) != nullptr) return false;
-  if (std::isnan(s.temp_c) || std::isnan(s.sg)) return false;
+  if (std::isnan(s.temp_c)) return false;
   PillState &p = st().pills[0];
   if (p.seen) return false;
   p = PillState{};
@@ -531,7 +575,7 @@ inline std::string interval_text(const PillState *p) {
   return m == 1 ? std::string("sender hvert minutt") : "sender hvert " + fmt0(m) + ". min";
 }
 
-enum KarStatus { KAR_NO_PILL = 0, KAR_NO_SIGNAL, KAR_WAITING, KAR_MEASURING, KAR_FERMENTING, KAR_STABLE };
+enum KarStatus { KAR_NO_PILL = 0, KAR_NO_SIGNAL, KAR_WAITING, KAR_NOT_FLOATING, KAR_MEASURING, KAR_FERMENTING, KAR_STABLE };
 
 inline KarStatus kar_status(uint64_t mac, uint32_t now_ms) {
   if (mac == 0) return KAR_NO_PILL;
@@ -539,6 +583,7 @@ inline KarStatus kar_status(uint64_t mac, uint32_t now_ms) {
   // Rett etter en omstart er det normalt at det tar litt tid før Pillen sender igjen.
   if ((p == nullptr || p->restored) && now_ms < pill_max_age_ms(p)) return KAR_WAITING;
   if (!pill_fresh(p, now_ms)) return KAR_NO_SIGNAL;
+  if (std::isnan(p->r.sg)) return KAR_NOT_FLOATING;
   if (!p->r.velocity_valid) return KAR_MEASURING;
   if (p->r.velocity <= -1.0f) return KAR_FERMENTING;
   if (std::fabs(p->r.velocity) < 1.0f) return KAR_STABLE;
@@ -550,13 +595,30 @@ inline const char *kar_status_text(KarStatus s) {
     case KAR_NO_PILL: return "INGEN PILL";
     case KAR_NO_SIGNAL: return "INGEN SIGNAL";
     case KAR_WAITING: return "VENTER";
+    case KAR_NOT_FLOATING: return "HAR KONTAKT";
     case KAR_FERMENTING: return "GJÆRER";
     case KAR_STABLE: return "STABIL";
     default: return "MÅLER";
   }
 }
 
+// Pillen heller som om den flyter, men SG er likevel ugyldig. Da er det kalibreringen det skorter på.
+inline bool looks_floating(const PillReading &r) { return r.tilt >= 15.0f && r.tilt < 75.0f; }
+
+// Kort tekst der SG-tallet ellers står.
+inline const char *no_sg_text(const PillReading &r) { return looks_floating(r) ? "Ugyldig SG" : "Ikke i væske"; }
+
+inline std::string no_sg_reason(const PillReading &r) {
+  if (looks_floating(r)) return "SG gir ikke mening. Kalibrer Pillen i RAPT-appen.";
+  const char *how = "flyter ikke fritt";
+  if (r.tilt < 15.0f) how = "står rett opp";
+  else if (r.tilt > 140.0f) how = "står på hodet";
+  else if (r.tilt >= 75.0f && r.tilt <= 105.0f) how = "ligger flatt";
+  return std::string("Pillen ") + how + ". Legg den i væske for å få SG.";
+}
+
 inline std::string trend_text(const PillReading &r) {
+  if (std::isnan(r.sg)) return no_sg_reason(r);
   if (!r.velocity_valid || std::isnan(r.velocity)) return "Trend kommer etter noen timer";
   float per_day = std::fabs(r.velocity) / 1000.0f;
   if (per_day < 0.0005f) return "Stabil siste døgn";
@@ -609,7 +671,7 @@ inline int build_series(const History &h, bool gravity, int window, int w, int h
   float lo = 1e9f, hi = -1e9f;
   for (int i = h.count - m; i < h.count; i++) {
     int k = h.index(i);
-    if (h.sg[k] == 0) continue;
+    if (gravity ? h.sg[k] == 0 : (h.temp[k] == 0 && h.sg[k] == 0)) continue;
     float v = gravity ? h.sg[k] / 10000.0f : h.temp[k] / 100.0f;
     int b = (h.count - 1 - i) / bucket;  // 0 = nyeste
     sum[b] += v;
