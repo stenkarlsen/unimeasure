@@ -234,6 +234,7 @@ esp32_ble_tracker:
     - then:
         - lambda: |-
             uint32_t now = millis();
+            nivamaler::st().ble_packets++;
             for (const auto &md : x.get_manufacturer_datas()) {
               if (md.uuid == decltype(md.uuid)::from_uint16(nivamaler::RAPT_COMPANY_ID)) {
                 nivamaler::PillReading r;
@@ -719,7 +720,15 @@ script:
           std::string t_txt = "––", g_txt = "––";
           if (p != nullptr) {
             t_txt = nivamaler::fmt1(p->r.temp_c) + "°";
-            g_txt = nivamaler::fmt3(p->r.sg);
+            if (!std::isnan(p->r.sg)) g_txt = nivamaler::fmt3(p->r.sg);
+          }
+          // Har skjermen kontakt, men SG ikke gir mening, står grunnen der tallet ellers er.
+          if (status == nivamaler::KAR_NOT_FLOATING) {
+            g_txt = "";
+            lv_label_set_text((lv_obj_t *) id(lbl_dash_sg_note), nivamaler::no_sg_text(p->r));
+            lv_obj_remove_flag((lv_obj_t *) id(lbl_dash_sg_note), LV_OBJ_FLAG_HIDDEN);
+          } else {
+            lv_obj_add_flag((lv_obj_t *) id(lbl_dash_sg_note), LV_OBJ_FLAG_HIDDEN);
           }
           lv_label_set_text((lv_obj_t *) id(lbl_dash_temp), t_txt.c_str());
           lv_label_set_text((lv_obj_t *) id(lbl_dash_sg), g_txt.c_str());
@@ -743,10 +752,10 @@ script:
             info = std::string("Pill ") + p->name;
             if (p->r.battery >= 0) info += "  ·  " + nivamaler::fmt0(p->r.battery) + " %";
             info += "\nSist hørt: " + nivamaler::pill_age_text(*p, now, now_epoch);
-            if (fresh && !std::isnan(id(g_bf_og)) && id(g_bf_og) > 1.0f)
+            if (fresh && !std::isnan(p->r.sg) && !std::isnan(id(g_bf_og)) && id(g_bf_og) > 1.0f)
               info += "\nOG " + nivamaler::fmt3(id(g_bf_og)) + "  ·  " + nivamaler::fmt1(nivamaler::abv_percent(id(g_bf_og), p->r.sg)) + " %";
           }
-          if (status != nivamaler::KAR_NO_PILL && status != nivamaler::KAR_WAITING) {
+          if (status != nivamaler::KAR_NO_PILL && status != nivamaler::KAR_WAITING && status != nivamaler::KAR_NOT_FLOATING) {
             auto t = clock;
             if (t.is_valid() && id(g_start_epoch) > 1600000000UL && (uint32_t) t.timestamp >= id(g_start_epoch))
               trend += "  ·  dag " + nivamaler::fmt0(((uint32_t) t.timestamp - id(g_start_epoch)) / 86400 + 1);
@@ -757,7 +766,7 @@ script:
 
           // Statusmerket.
           uint32_t fg = 0x9AA39D, bg = 0x1A1E20;
-          if (status == nivamaler::KAR_FERMENTING) { fg = 0xC8F031; bg = 0x1E2A0A; }
+          if (status == nivamaler::KAR_FERMENTING || status == nivamaler::KAR_NOT_FLOATING) { fg = 0xC8F031; bg = 0x1E2A0A; }
           else if (status == nivamaler::KAR_STABLE) { fg = 0xF2F5F0; bg = 0x23292C; }
           else if (status == nivamaler::KAR_MEASURING || status == nivamaler::KAR_WAITING) { fg = 0xF7C04A; bg = 0x2A2210; }
           else if (status == nivamaler::KAR_NO_SIGNAL) { fg = 0xFF7A7A; bg = 0x241416; }
@@ -799,6 +808,12 @@ script:
           text: !lambda |-
             const auto &c = nivamaler::st().crash;
             return c.empty() ? std::string("Ingen feil er registrert.") : c;
+      - lvgl.label.update:
+          id: lbl_crash_intro
+          text: !lambda |-
+            return nivamaler::st().crash.empty()
+              ? std::string("Her vises årsaken hvis skjermen starter på nytt etter en feil.")
+              : std::string("Skjermen startet på nytt etter en feil. Ta et bilde av denne siden og send det til den som hjelper deg med skjermen.");
       - lvgl.label.update:
           id: lbl_crash_info
           text: !lambda |-
@@ -999,8 +1014,18 @@ script:
             s += "Rå avstand:  " + nivamaler::fmt1(id(g_last_raw_cm)) + " cm\n";
             s += "Temperatur:  " + (hs.seen && hs.r.temp_ok ? nivamaler::fmt1(hs.r.temp_c) + " °C" : std::string("–")) + "\n";
             s += "Batteri i målehodet:  " + (hs.seen && !std::isnan(hs.r.batt_v) ? nivamaler::fmt2(hs.r.batt_v) + " V" : std::string("–")) + "\n";
-            s += "Piller hørt:  " + nivamaler::fmt0(pills) + (iv.empty() ? std::string() : "  ·  valgt Pill " + iv) + "\n";
-            s += "Forkastet Pill-signal:  " + (nivamaler::st().pill_reject[0] ? std::string(nivamaler::st().pill_reject) : std::string("ingen")) + "\n";
+            s += "Piller hørt:  " + nivamaler::fmt0(pills) + (iv.empty() ? std::string() : "  ·  valgt Pill " + iv) +
+                 "  ·  " + nivamaler::fmt0(nivamaler::st().ble_packets) + " Bluetooth-pakker\n";
+            nivamaler::PillState *sel = nivamaler::find_pill(id(g_pill));
+            if (sel != nullptr && std::isnan(sel->r.sg)) {
+              char b[72];
+              if (std::isnan(sel->r.sg_raw)) snprintf(b, sizeof(b), "SG fra Pillen er ugyldig\n");
+              else snprintf(b, sizeof(b), "Ugyldig SG fra Pillen:  %.3f  ·  heller %.0f°\n",
+                            (double) std::max(-9999.0f, std::min(9999.0f, sel->r.sg_raw)), std::isnan(sel->r.tilt) ? 0.0 : (double) sel->r.tilt);
+              s += b;
+            } else {
+              s += "Forkastet Pill-signal:  " + (nivamaler::st().pill_reject[0] ? std::string(nivamaler::st().pill_reject) : std::string("ingen")) + "\n";
+            }
             s += "Internminne:  " + nivamaler::fmt0(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024) + " kB ledig, minst " +
                  nivamaler::fmt0(heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL) / 1024) + " kB, største bit " +
                  nivamaler::fmt0(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL) / 1024) + " kB\n";
@@ -1056,8 +1081,8 @@ script:
             }
             shown++;
             lv_obj_remove_flag(rows[i], LV_OBJ_FLAG_HIDDEN);
-            std::string s = std::string("Pill ") + p.name + "\n" + nivamaler::fmt1(p.r.temp_c) + " °C  ·  SG " +
-                            nivamaler::fmt3(p.r.sg) + "  ·  " + nivamaler::pill_age_text(p, now, now_epoch) +
+            std::string s = std::string("Pill ") + p.name + "\n" + nivamaler::fmt1(p.r.temp_c) + " °C  ·  " +
+                            (std::isnan(p.r.sg) ? std::string(nivamaler::looks_floating(p.r) ? "ugyldig SG" : "ikke i væske") : "SG " + nivamaler::fmt3(p.r.sg)) + "  ·  " + nivamaler::pill_age_text(p, now, now_epoch) +
                             (p.restored ? "  ·  venter på nytt signal" : "");
             lv_label_set_text(lbls[i], s.c_str());
             bool sel = p.mac == id(g_pill);
@@ -1069,7 +1094,7 @@ script:
           std::string none = id(g_pill) == 0 ? std::string("Ingen Pill hørt ennå.")
                                              : "Pill " + nivamaler::mac_tail(id(g_pill)) + " er valgt, og skjermen husker den.\nVenter på neste signal.";
           none += "\n\nPillen må stå på Bluetooth. Den sover mellom sendingene, og når den ligger flatt. "
-                  "Ha den i væske eller hold den stående, og vent til den sender igjen.";
+                  "Legg den i væske så den flyter fritt, og vent til den sender igjen.";
           lv_label_set_text((lv_obj_t *) id(lbl_pills_none), none.c_str());
           if (shown == 0) lv_obj_remove_flag((lv_obj_t *) id(lbl_pills_none), LV_OBJ_FLAG_HIDDEN);
           else lv_obj_add_flag((lv_obj_t *) id(lbl_pills_none), LV_OBJ_FLAG_HIDDEN);
@@ -1369,8 +1394,10 @@ script:
                   if (p != nullptr) {
                     root["temp"] = std::round(p->r.temp_c * 10.0f) / 10.0f;
                     root["temp_unit"] = "C";
-                    root["gravity"] = std::round(p->r.sg * 10000.0f) / 10000.0f;
-                    root["gravity_unit"] = "G";
+                    if (!std::isnan(p->r.sg)) {
+                      root["gravity"] = std::round(p->r.sg * 10000.0f) / 10000.0f;
+                      root["gravity_unit"] = "G";
+                    }
                     if (p->r.battery >= 0) root["battery"] = p->r.battery;
                   }
 

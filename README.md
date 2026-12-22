@@ -24,7 +24,7 @@ Sett Pillen til **Bluetooth** i oppsettsiden til Pillen. Den dukker da opp under
 
 Pillen sender bare en kort stund om gangen, med tiden du har valgt mellom hver sending, og sover ellers. Den sover også når den ligger flatt. Skjermen kan ikke vekke den. Etter et strømbrudd viser skjermen derfor siste måling i grått med merket **VENTER** til Pillen sender igjen. Skjermen husker hvilken Pill som er valgt, så du trenger ikke velge den på nytt.
 
-Forkaster skjermen et signal fra en Pill (for eksempel fordi SG er utenfor 0,900–1,200), står det under *Innstillinger → Diagnose*.
+Pillen regner ut SG fra hvor mye den heller. Flyter den ikke fritt i væske, sender den et meningsløst tall. Da viser skjermen merket **HAR KONTAKT**, temperaturen og «Ikke i væske» der SG ellers står, og sier om Pillen står rett opp, ligger flatt eller står på hodet. Tallet Pillen sendte, står under *Innstillinger → Diagnose*.
 
 ## Hvis skjermen starter på nytt av seg selv
 
