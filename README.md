@@ -2,7 +2,7 @@
 
 To deler som snakker sammen over Bluetooth:
 
-- **Veggskjermen** henger på veggen ved ett gjæringskar og får strøm fra USB-C. Forsiden viser temperatur og SG fra karets RAPT Pill, med graf for siste uke (kan endres under *Innstillinger → Skjerm*: 1 døgn, 3 døgn, 1 uke, 2 uker eller hele ølet). Grafen lagres en gang i timen og overlever omstart. Skjermen regner også om målingene fra målehodet til liter ut fra din egen kalibrering.
+- **Veggskjermen** henger på veggen ved ett gjæringskar og får strøm fra USB-C. Forsiden viser temperatur og SG fra karets RAPT Pill, med graf for siste uke (kan endres under *Innstillinger → Skjerm*: 1 døgn, 3 døgn, 1 uke, 2 uker eller hele ølet). Grafen lagres hver halvtime og overlever omstart. Skjermen regner også om målingene fra målehodet til liter ut fra din egen kalibrering.
 - **Målehodet** er en liten batteridrevet boks uten skjerm. Den settes på 4"-flensen på tanken, måler avstanden ned til væsken med ultralyd og sender tallet til veggskjermen.
 
 Én skjerm hører til ett kar. Har du flere kar, får hvert kar sin egen skjerm med egen kalibrering og egen Pill. Det samme målehodet kan brukes på alle karene.
@@ -21,6 +21,8 @@ Virker uten Home Assistant og uten sky. Wi-Fi brukes bare til klokke, oppdaterin
 ## RAPT Pill
 
 Sett Pillen til **Bluetooth** i oppsettsiden til Pillen. Den dukker da opp under *Innstillinger → Øl og Pill* på skjermen, og du trykker **Velg** på Pillen som ligger i karet. Skjermen lytter bare; den sender ingenting til Pillen.
+
+Pillen sender bare en kort stund om gangen, med tiden du har valgt mellom hver sending, og sover ellers. Den sover også når den ligger flatt. Skjermen kan ikke vekke den. Etter et strømbrudd viser skjermen derfor siste måling i grått med merket **VENTER** til Pillen sender igjen. Skjermen husker hvilken Pill som er valgt, så du trenger ikke velge den på nytt.
 
 Forkaster skjermen et signal fra en Pill (for eksempel fordi SG er utenfor 0,900–1,200), står det under *Innstillinger → Diagnose*.
 

@@ -32,6 +32,7 @@ esphome:
   on_shutdown:
     - then:
         - script.execute: hist_save
+        - script.execute: pill_save
   on_boot:
     - priority: -100
       then:
@@ -40,6 +41,11 @@ esphome:
             auto &h = nivamaler::st().hist;
             ESPPreferenceObject pref = global_preferences->make_preference(sizeof(nivamaler::History), fnv1_hash("unimeasure_history_v1"));
             if (!pref.load(&h) || !h.valid()) h.clear();
+        # Siste måling fra Pillen, så forsiden ikke er tom etter et strømbrudd.
+        - lambda: |-
+            nivamaler::SavedPill sp;
+            ESPPreferenceObject pref = global_preferences->make_preference(sizeof(sp), fnv1_hash("unimeasure_pill_v1"));
+            if (pref.load(&sp)) nivamaler::restore_pill(sp, id(g_pill));
         # Startet skjermen på nytt etter en feil? Ta vare på rapporten og vis den, så den kan tas bilde av.
         - lambda: |-
             auto &s = nivamaler::st();
@@ -166,9 +172,14 @@ ota:
 
 wifi:
   # Ingen faste Wi-Fi-opplysninger: settes opp av brukeren.
+  # Standard er å starte skjermen på nytt etter 15 minutter uten Wi-Fi. Det skal den ikke:
+  # den virker uten nett, og en omstart ville kastet siste måling fra Pillen.
+  reboot_timeout: 0s
   ap:
     ssid: "Nivamaler-oppsett"
-    ap_timeout: 30s
+    # Etter et strømbrudd bruker ruteren noen minutter på å starte. Vent så lenge før skjermen
+    # lager sitt eget nett, for det gjør Bluetooth-lyttingen dårligere.
+    ap_timeout: 4min
   on_connect:
     - script.execute: refresh_status
     - script.execute: refresh_settings_pages
@@ -216,6 +227,9 @@ time:
 esp32_ble_tracker:
   scan_parameters:
     active: false   # bare lytte, aldri spørre – sparer strøm på Pillen
+    # Mens skjermen har sitt eget oppsettsnett oppe, må lyttingen dele radioen med det.
+    # Standard er 30 av 320 ms, og da er det lett å gå glipp av Pillen.
+    connection_scan_window: 100ms
   on_ble_advertise:
     - then:
         - lambda: |-
@@ -231,6 +245,10 @@ esp32_ble_tracker:
                 char addr[24];
                 x.address_str_to(addr);
                 nivamaler::store_pill(x.address_uint64(), addr, r, x.get_rssi(), now);
+                // Høyst hvert 10. minutt, for å spare flashminnet.
+                if (x.address_uint64() == id(g_pill) &&
+                    (id(g_pill_saved_ms) == 0 || (uint32_t) (now - id(g_pill_saved_ms)) > 10 * 60 * 1000))
+                  id(pill_save).execute();
               } else if (md.uuid == decltype(md.uuid)::from_uint16(nivamaler::HEAD_COMPANY_ID)) {
                 nivamaler::HeadReading h;
                 if (!nivamaler::parse_head(md.data.data(), md.data.size(), h)) continue;
@@ -440,6 +458,9 @@ globals:
     initial_value: "NAN"
 
   # Ikke lagret
+  - id: g_pill_saved_ms
+    type: uint32_t     # når siste måling fra Pillen ble lagret, 0 = ikke siden oppstart
+    initial_value: "0"
   - id: g_hist_dirty
     type: bool
     initial_value: "false"
@@ -690,7 +711,9 @@ script:
 
           nivamaler::KarStatus status = nivamaler::kar_status(mac, now);
           nivamaler::PillState *p = nivamaler::find_pill(mac);
-          bool fresh = p != nullptr && status != nivamaler::KAR_NO_SIGNAL && status != nivamaler::KAR_NO_PILL;
+          bool fresh = nivamaler::pill_fresh(p, now);
+          auto clock = id(sntp_time).now();
+          uint32_t now_epoch = clock.is_valid() ? (uint32_t) clock.timestamp : 0;
 
           // Store tall. Gamle tall vises grått når Pillen har vært stille lenge.
           std::string t_txt = "––", g_txt = "––";
@@ -709,18 +732,22 @@ script:
             trend = "Ingen Pill er valgt ennå.";
             info = "Velg Pill under\nInnstillinger";
           } else if (p == nullptr) {
-            trend = "Venter på første signal fra Pillen.";
+            trend = status == nivamaler::KAR_WAITING ? "Venter på signal fra Pillen. Det kan ta litt tid." : "Har ikke hørt Pillen siden oppstart.";
             info = std::string("Pill ") + nivamaler::mac_tail(mac) + "\nikke hørt ennå";
           } else {
-            trend = fresh ? nivamaler::trend_text(p->r) : std::string("Pillen har ikke sendt på en stund.");
+            if (fresh) trend = nivamaler::trend_text(p->r);
+            else if (status == nivamaler::KAR_WAITING) {
+              std::string iv = nivamaler::interval_text(p);
+              trend = "Venter på nytt signal" + (iv.empty() ? std::string(" fra Pillen.") : ". Pillen " + iv + ".");
+            } else trend = "Pillen har ikke sendt på en stund.";
             info = std::string("Pill ") + p->name;
             if (p->r.battery >= 0) info += "  ·  " + nivamaler::fmt0(p->r.battery) + " %";
-            info += "\nSist hørt: " + nivamaler::age_text((uint32_t) (now - p->last_ms));
+            info += "\nSist hørt: " + nivamaler::pill_age_text(*p, now, now_epoch);
             if (fresh && !std::isnan(id(g_bf_og)) && id(g_bf_og) > 1.0f)
               info += "\nOG " + nivamaler::fmt3(id(g_bf_og)) + "  ·  " + nivamaler::fmt1(nivamaler::abv_percent(id(g_bf_og), p->r.sg)) + " %";
           }
-          if (status != nivamaler::KAR_NO_PILL) {
-            auto t = id(sntp_time).now();
+          if (status != nivamaler::KAR_NO_PILL && status != nivamaler::KAR_WAITING) {
+            auto t = clock;
             if (t.is_valid() && id(g_start_epoch) > 1600000000UL && (uint32_t) t.timestamp >= id(g_start_epoch))
               trend += "  ·  dag " + nivamaler::fmt0(((uint32_t) t.timestamp - id(g_start_epoch)) / 86400 + 1);
             if (!std::isnan(id(g_fill_vol))) trend += "  ·  " + nivamaler::fmt1(id(g_fill_vol)) + " L";
@@ -732,7 +759,7 @@ script:
           uint32_t fg = 0x9AA39D, bg = 0x1A1E20;
           if (status == nivamaler::KAR_FERMENTING) { fg = 0xC8F031; bg = 0x1E2A0A; }
           else if (status == nivamaler::KAR_STABLE) { fg = 0xF2F5F0; bg = 0x23292C; }
-          else if (status == nivamaler::KAR_MEASURING) { fg = 0xF7C04A; bg = 0x2A2210; }
+          else if (status == nivamaler::KAR_MEASURING || status == nivamaler::KAR_WAITING) { fg = 0xF7C04A; bg = 0x2A2210; }
           else if (status == nivamaler::KAR_NO_SIGNAL) { fg = 0xFF7A7A; bg = 0x241416; }
           lv_label_set_text((lv_obj_t *) id(lbl_dash_status), nivamaler::kar_status_text(status));
           lv_obj_set_style_text_color((lv_obj_t *) id(lbl_dash_status), lv_color_hex(fg), 0);
@@ -781,6 +808,20 @@ script:
                      (unsigned) (heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL) / 1024), id(wifi_ip).state.c_str());
             return std::string(b);
       - lvgl.page.show: p_crash
+
+  # Lagrer siste måling fra Pillen i karet. Gamle, gjenopprettede målinger lagres ikke på nytt.
+  - id: pill_save
+    mode: single
+    then:
+      - lambda: |-
+          nivamaler::PillState *p = nivamaler::find_pill(id(g_pill));
+          if (p == nullptr || p->restored) return;
+          auto t = id(sntp_time).now();
+          uint32_t age_s = (uint32_t) (millis() - p->last_ms) / 1000;
+          nivamaler::SavedPill sp = nivamaler::pack_pill(*p, t.is_valid() ? (uint32_t) t.timestamp - age_s : 0);
+          ESPPreferenceObject pref = global_preferences->make_preference(sizeof(sp), fnv1_hash("unimeasure_pill_v1"));
+          pref.save(&sp);
+          id(g_pill_saved_ms) = std::max<uint32_t>(1, millis());
 
   # Lagrer grafen i flash, så den overlever omstart og oppdatering.
   - id: hist_save
@@ -951,13 +992,14 @@ script:
             const auto &hs = nivamaler::st().head;
             bool on = nivamaler::head_online(now);
             int pills = 0;
-            for (const auto &p : nivamaler::st().pills) if (p.seen) pills++;
+            for (const auto &p : nivamaler::st().pills) if (p.seen && !p.restored) pills++;
+            std::string iv = nivamaler::interval_text(nivamaler::find_pill(id(g_pill)));
             std::string s;
             s += std::string("Målehode:  ") + (on ? "på  (" + nivamaler::fmt0(hs.rssi) + " dBm)" : std::string("av")) + "\n";
             s += "Rå avstand:  " + nivamaler::fmt1(id(g_last_raw_cm)) + " cm\n";
             s += "Temperatur:  " + (hs.seen && hs.r.temp_ok ? nivamaler::fmt1(hs.r.temp_c) + " °C" : std::string("–")) + "\n";
             s += "Batteri i målehodet:  " + (hs.seen && !std::isnan(hs.r.batt_v) ? nivamaler::fmt2(hs.r.batt_v) + " V" : std::string("–")) + "\n";
-            s += "Piller hørt:  " + nivamaler::fmt0(pills) + "\n";
+            s += "Piller hørt:  " + nivamaler::fmt0(pills) + (iv.empty() ? std::string() : "  ·  valgt Pill " + iv) + "\n";
             s += "Forkastet Pill-signal:  " + (nivamaler::st().pill_reject[0] ? std::string(nivamaler::st().pill_reject) : std::string("ingen")) + "\n";
             s += "Internminne:  " + nivamaler::fmt0(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024) + " kB ledig, minst " +
                  nivamaler::fmt0(heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL) / 1024) + " kB, største bit " +
@@ -1003,6 +1045,8 @@ script:
           lv_obj_t *lbls[4] = {(lv_obj_t *) id(lbl_pill_0), (lv_obj_t *) id(lbl_pill_1), (lv_obj_t *) id(lbl_pill_2), (lv_obj_t *) id(lbl_pill_3)};
           lv_obj_t *btns[4] = {(lv_obj_t *) id(btn_pill_0), (lv_obj_t *) id(btn_pill_1), (lv_obj_t *) id(btn_pill_2), (lv_obj_t *) id(btn_pill_3)};
           lv_obj_t *btn_lbls[4] = {(lv_obj_t *) id(lbl_btn_pill_0), (lv_obj_t *) id(lbl_btn_pill_1), (lv_obj_t *) id(lbl_btn_pill_2), (lv_obj_t *) id(lbl_btn_pill_3)};
+          auto clock = id(sntp_time).now();
+          uint32_t now_epoch = clock.is_valid() ? (uint32_t) clock.timestamp : 0;
           int shown = 0;
           for (int i = 0; i < 4; i++) {
             const auto &p = nivamaler::st().pills[i];
@@ -1013,7 +1057,8 @@ script:
             shown++;
             lv_obj_remove_flag(rows[i], LV_OBJ_FLAG_HIDDEN);
             std::string s = std::string("Pill ") + p.name + "\n" + nivamaler::fmt1(p.r.temp_c) + " °C  ·  SG " +
-                            nivamaler::fmt3(p.r.sg) + "  ·  " + nivamaler::age_text((uint32_t) (now - p.last_ms));
+                            nivamaler::fmt3(p.r.sg) + "  ·  " + nivamaler::pill_age_text(p, now, now_epoch) +
+                            (p.restored ? "  ·  venter på nytt signal" : "");
             lv_label_set_text(lbls[i], s.c_str());
             bool sel = p.mac == id(g_pill);
             lv_label_set_text(btn_lbls[i], sel ? "Valgt" : "Velg");
@@ -1021,6 +1066,11 @@ script:
             lv_obj_set_style_text_color(btns[i], lv_color_hex(sel ? 0x0B0D0C : 0xF2F5F0), 0);
             lv_obj_set_style_border_color(btns[i], lv_color_hex(sel ? 0xC8F031 : 0x2E3538), 0);
           }
+          std::string none = id(g_pill) == 0 ? std::string("Ingen Pill hørt ennå.")
+                                             : "Pill " + nivamaler::mac_tail(id(g_pill)) + " er valgt, og skjermen husker den.\nVenter på neste signal.";
+          none += "\n\nPillen må stå på Bluetooth. Den sover mellom sendingene, og når den ligger flatt. "
+                  "Ha den i væske eller hold den stående, og vent til den sender igjen.";
+          lv_label_set_text((lv_obj_t *) id(lbl_pills_none), none.c_str());
           if (shown == 0) lv_obj_remove_flag((lv_obj_t *) id(lbl_pills_none), LV_OBJ_FLAG_HIDDEN);
           else lv_obj_add_flag((lv_obj_t *) id(lbl_pills_none), LV_OBJ_FLAG_HIDDEN);
 
@@ -1048,6 +1098,7 @@ script:
             lambda: "return id(g_hist_dirty);"
           then:
             - script.execute: hist_save
+      - script.execute: pill_save
       - script.execute: refresh_pills
       - script.execute: refresh_dash
 
@@ -1299,7 +1350,7 @@ script:
               if (id(txt_bf_id).state.size() < 6) return false;
               if (!wifi::global_wifi_component->is_connected()) return false;
               nivamaler::PillState *p = nivamaler::find_pill(id(g_pill));
-              return p != nullptr && nivamaler::is_fresh(p->seen, p->last_ms, millis(), 30 * 60 * 1000);
+              return p != nullptr && nivamaler::pill_fresh(p, millis());
           then:
             - http_request.post:
                 url: !lambda |-
@@ -1363,7 +1414,7 @@ interval:
           if (h.count == 0) {
             nivamaler::PillState *p = nivamaler::find_pill(id(g_pill));
             auto t = id(sntp_time).now();
-            if (p != nullptr && nivamaler::is_fresh(p->seen, p->last_ms, millis(), 30 * 60 * 1000))
+            if (p != nullptr && nivamaler::pill_fresh(p, millis()))
               h.push(p->r.temp_c, p->r.sg, t.is_valid() ? (uint32_t) t.timestamp : 0);
           }
       - script.execute: refresh_status
@@ -1382,15 +1433,15 @@ interval:
       - lambda: |-
           auto &h = nivamaler::st().hist;
           nivamaler::PillState *p = nivamaler::find_pill(id(g_pill));
-          bool ok = p != nullptr && nivamaler::is_fresh(p->seen, p->last_ms, millis(), 30 * 60 * 1000);
+          bool ok = p != nullptr && nivamaler::pill_fresh(p, millis());
           auto t = id(sntp_time).now();
           uint32_t epoch = t.is_valid() ? (uint32_t) t.timestamp : 0;
           if (ok) h.push(p->r.temp_c, p->r.sg, epoch);
           else if (h.count > 0) h.push(NAN, NAN, epoch);
       - script.execute: refresh_dash
 
-  - interval: 60min
-    startup_delay: 60min
+  - interval: 30min
+    startup_delay: 30min
     then:
       - script.execute: hist_save
 
