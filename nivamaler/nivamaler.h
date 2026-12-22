@@ -322,7 +322,32 @@ struct PillState {
   int rssi{0};
   uint32_t last_ms{0};
   bool seen{false};
+  bool restored{false};       // målingen er hentet fra flash etter en omstart, Pillen er ikke hørt ennå
+  uint32_t restored_epoch{0};  // når den lagrede målingen ble mottatt, 0 = ukjent
+  uint16_t gaps_s[4]{0};       // tiden mellom de siste sendingene
+  uint8_t gap_next{0};
+
+  // Hvor ofte Pillen sender, i sekunder. 0 = ikke lært ennå. En sending skjermen gikk glipp av gir
+  // dobbel tid, derfor brukes den korteste.
+  uint16_t interval_s() const {
+    uint16_t best = 0;
+    for (uint16_t g : gaps_s)
+      if (g != 0 && (best == 0 || g < best)) best = g;
+    return best;
+  }
 };
+
+// Siste måling fra Pillen i karet, lagret i flash så den overlever strømbrudd.
+struct SavedPill {
+  uint32_t magic{0};
+  uint32_t epoch{0};
+  uint64_t mac{0};
+  float temp_c{0}, sg{0}, velocity{0};
+  int16_t battery{-1};
+  uint16_t interval_s{0};
+  uint32_t velocity_valid{0};
+};
+static constexpr uint32_t SAVED_PILL_MAGIC = 0x554D5031;  // "UMP1"
 
 struct HeadState {
   HeadReading r{};
@@ -332,7 +357,7 @@ struct HeadState {
 };
 
 // Historikk for grafen. Verdiene lagres som heltall for å spare minne.
-// Hele strukturen lagres også i flash en gang i timen, så grafen overlever omstart.
+// Hele strukturen lagres også i flash hver halvtime, så grafen overlever omstart.
 struct History {
   uint32_t magic{HISTORY_MAGIC};
   uint32_t last_epoch{0};        // når siste punkt ble lagt inn (sekunder siden 1970), 0 = ukjent
@@ -399,6 +424,7 @@ inline PillState *find_pill(uint64_t mac) {
 // Lagrer en måling fra en Pill. Er listen full, byttes den som har vært stille lengst.
 inline void store_pill(uint64_t mac, const char *addr, const PillReading &r, int rssi, uint32_t now_ms) {
   PillState *slot = find_pill(mac);
+  bool known = slot != nullptr;
   if (slot == nullptr) {
     for (auto &p : st().pills)
       if (!p.seen) { slot = &p; break; }
@@ -408,6 +434,17 @@ inline void store_pill(uint64_t mac, const char *addr, const PillReading &r, int
     for (auto &p : st().pills)
       if ((uint32_t) (now_ms - p.last_ms) > (uint32_t) (now_ms - slot->last_ms)) slot = &p;
   }
+  if (!known) {
+    *slot = PillState{};
+  } else if (!slot->restored) {
+    // Pillen sender samme måling flere ganger på rad. Først etter en pause er det en ny sending.
+    uint32_t gap = (now_ms - slot->last_ms) / 1000;
+    if (gap >= 45 && gap <= 3 * 3600) {
+      slot->gaps_s[slot->gap_next] = (uint16_t) gap;
+      slot->gap_next = (slot->gap_next + 1) % 4;
+    }
+  }
+  slot->restored = false;
   slot->mac = mac;
   size_t len = addr ? strlen(addr) : 0;
   const char *tail = len >= 5 ? addr + len - 5 : (addr ? addr : "");
@@ -425,22 +462,83 @@ inline std::string mac_tail(uint64_t mac) {
   return buf;
 }
 
+inline SavedPill pack_pill(const PillState &p, uint32_t epoch) {
+  SavedPill s;
+  s.magic = SAVED_PILL_MAGIC;
+  s.epoch = epoch;
+  s.mac = p.mac;
+  s.temp_c = p.r.temp_c;
+  s.sg = p.r.sg;
+  s.velocity = std::isnan(p.r.velocity) ? 0.0f : p.r.velocity;
+  s.velocity_valid = p.r.velocity_valid;
+  s.battery = (int16_t) p.r.battery;
+  s.interval_s = p.interval_s();
+  return s;
+}
+
+// Legger den lagrede målingen tilbake etter en omstart. Den vises i grått til Pillen høres igjen.
+inline bool restore_pill(const SavedPill &s, uint64_t selected) {
+  if (s.magic != SAVED_PILL_MAGIC || s.mac == 0 || s.mac != selected || find_pill(s.mac) != nullptr) return false;
+  if (std::isnan(s.temp_c) || std::isnan(s.sg)) return false;
+  PillState &p = st().pills[0];
+  if (p.seen) return false;
+  p = PillState{};
+  p.mac = s.mac;
+  snprintf(p.name, sizeof(p.name), "%s", mac_tail(s.mac).c_str());
+  p.r.temp_c = s.temp_c;
+  p.r.sg = s.sg;
+  p.r.velocity = s.velocity;
+  p.r.velocity_valid = s.velocity_valid != 0;
+  p.r.battery = s.battery;
+  p.gaps_s[0] = s.interval_s;
+  p.gap_next = 1;
+  p.restored = true;
+  p.restored_epoch = s.epoch;
+  p.seen = true;
+  return true;
+}
+
+// Så lenge regnes en måling som fersk: minst en halvtime, og lenge nok til å tåle én tapt sending.
+inline uint32_t pill_max_age_ms(const PillState *p) {
+  uint32_t s = p == nullptr ? 0 : p->interval_s() * 5u / 2u;
+  return std::min<uint32_t>(3 * 3600, std::max<uint32_t>(30 * 60, s)) * 1000u;
+}
+inline bool pill_fresh(const PillState *p, uint32_t now_ms) {
+  return p != nullptr && !p->restored && is_fresh(p->seen, p->last_ms, now_ms, pill_max_age_ms(p));
+}
+
 inline bool head_online(uint32_t now_ms) { return is_fresh(st().head.seen, st().head.last_ms, now_ms, 3000); }
 
 // ---------- Tekster til skjermen ----------
-inline std::string age_text(uint32_t age_ms) {
-  uint32_t s = age_ms / 1000;
+inline std::string age_text_s(uint32_t s) {
   if (s < 90) return "nå";
   if (s < 3600) return fmt0(s / 60) + " min siden";
-  return fmt0(s / 3600) + " t siden";
+  if (s < 48 * 3600) return fmt0(s / 3600) + " t siden";
+  return fmt0(s / 86400) + " d siden";
+}
+inline std::string age_text(uint32_t age_ms) { return age_text_s(age_ms / 1000); }
+
+// Når Pillen sist ble hørt. now_epoch = 0 betyr at klokken ikke er stilt ennå.
+inline std::string pill_age_text(const PillState &p, uint32_t now_ms, uint32_t now_epoch) {
+  if (!p.restored) return age_text((uint32_t) (now_ms - p.last_ms));
+  if (now_epoch == 0 || p.restored_epoch == 0 || now_epoch < p.restored_epoch) return "før omstart";
+  return age_text_s(now_epoch - p.restored_epoch);
+}
+// «sender hvert 5. min», eller tom tekst når det ikke er lært ennå.
+inline std::string interval_text(const PillState *p) {
+  if (p == nullptr || p->interval_s() == 0) return "";
+  int m = std::max(1, (int) std::lround(p->interval_s() / 60.0f));
+  return m == 1 ? std::string("sender hvert minutt") : "sender hvert " + fmt0(m) + ". min";
 }
 
-enum KarStatus { KAR_NO_PILL = 0, KAR_NO_SIGNAL, KAR_MEASURING, KAR_FERMENTING, KAR_STABLE };
+enum KarStatus { KAR_NO_PILL = 0, KAR_NO_SIGNAL, KAR_WAITING, KAR_MEASURING, KAR_FERMENTING, KAR_STABLE };
 
 inline KarStatus kar_status(uint64_t mac, uint32_t now_ms) {
   if (mac == 0) return KAR_NO_PILL;
   PillState *p = find_pill(mac);
-  if (p == nullptr || !is_fresh(p->seen, p->last_ms, now_ms, 30 * 60 * 1000)) return KAR_NO_SIGNAL;
+  // Rett etter en omstart er det normalt at det tar litt tid før Pillen sender igjen.
+  if ((p == nullptr || p->restored) && now_ms < pill_max_age_ms(p)) return KAR_WAITING;
+  if (!pill_fresh(p, now_ms)) return KAR_NO_SIGNAL;
   if (!p->r.velocity_valid) return KAR_MEASURING;
   if (p->r.velocity <= -1.0f) return KAR_FERMENTING;
   if (std::fabs(p->r.velocity) < 1.0f) return KAR_STABLE;
@@ -451,6 +549,7 @@ inline const char *kar_status_text(KarStatus s) {
   switch (s) {
     case KAR_NO_PILL: return "INGEN PILL";
     case KAR_NO_SIGNAL: return "INGEN SIGNAL";
+    case KAR_WAITING: return "VENTER";
     case KAR_FERMENTING: return "GJÆRER";
     case KAR_STABLE: return "STABIL";
     default: return "MÅLER";

@@ -2251,7 +2251,7 @@ lvgl:
             width: 680
             long_mode: wrap
             text_align: center
-            text: "Ingen Pill hørt ennå.\n\nSett Pillen til Bluetooth i oppsettet på Pillen, og vent noen minutter. Pillen sender bare en kort stund om gangen."
+            text: "Ingen Pill hørt ennå.\n\nPillen må stå på Bluetooth. Den sover mellom sendingene, og når den ligger flatt. Ha den i væske eller hold den stående, og vent til den sender igjen."
             text_font: f_m
             text_line_space: 6
             styles: st_muted
