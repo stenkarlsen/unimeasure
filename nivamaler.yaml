@@ -40,6 +40,27 @@ esphome:
             auto &h = nivamaler::st().hist;
             ESPPreferenceObject pref = global_preferences->make_preference(sizeof(nivamaler::History), fnv1_hash("unimeasure_history_v1"));
             if (!pref.load(&h) || !h.valid()) h.clear();
+        # Startet skjermen på nytt etter en feil? Ta vare på rapporten og vis den, så den kan tas bilde av.
+        - lambda: |-
+            auto &s = nivamaler::st();
+            ESPPreferenceObject pref = global_preferences->make_preference(sizeof(nivamaler::CrashStore), fnv1_hash("unimeasure_crash_v1"));
+            auto store = std::make_unique<nivamaler::CrashStore>();
+            if (esp32::crash_handler_has_data()) {
+              s.crash.clear();
+              id(g_crash_capture) = true;
+              esp32::crash_handler_log();
+              id(g_crash_capture) = false;
+              esp32::crash_handler_clear();
+              store->magic = nivamaler::CRASH_MAGIC;
+              snprintf(store->text, sizeof(store->text), "%s", s.crash.c_str());
+              s.crash = store->text;
+              pref.save(store.get());
+              id(g_crash_new) = true;
+            } else if (pref.load(store.get()) && store->magic == nivamaler::CRASH_MAGIC) {
+              store->text[sizeof(store->text) - 1] = 0;
+              s.crash = store->text;
+            }
+            id(txt_crash).publish_state(s.crash.empty() ? std::string("Ingen") : nivamaler::utf8_trim(s.crash, 250));
         - light.turn_on:
             id: backlight
             brightness: !lambda "return id(g_brightness) / 100.0f;"
@@ -51,6 +72,11 @@ esphome:
               - lvgl.page.show: p_onb1
             else:
               - lvgl.page.show: p_main
+        - if:
+            condition:
+              lambda: "return id(g_crash_new);"
+            then:
+              - script.execute: show_crash
 
 esp32:
   board: esp32-s3-devkitc-1
@@ -64,8 +90,18 @@ esp32:
       CONFIG_ESP32S3_DATA_CACHE_LINE_64B: "y"
       CONFIG_SPIRAM_FETCH_INSTRUCTIONS: "y"
       CONFIG_SPIRAM_RODATA: "y"
+      # Lar vanlige minneforespørsler bruke det store ekstraminnet: alt over 4 kB legges der, og er
+      # internminnet fullt, brukes ekstraminnet i stedet for at skjermen krasjer.
+      CONFIG_SPIRAM_USE_CAPS_ALLOC: "n"
+      CONFIG_SPIRAM_USE_MALLOC: "y"
+      CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL: "4096"
+      # Krypteringen (https) følger samme regel. Den trenger over 16 kB om gangen.
+      CONFIG_MBEDTLS_INTERNAL_MEM_ALLOC: "n"
+      CONFIG_MBEDTLS_DEFAULT_MEM_ALLOC: "y"
       # Lar Bluetooth bruke det store ekstraminnet, så det blir nok igjen til Wi-Fi.
       CONFIG_BT_ALLOCATION_FROM_SPIRAM_FIRST: "y"
+    advanced:
+      loop_task_stack_size: 12288
 
 psram:
   mode: octal
@@ -79,6 +115,13 @@ logger:
   level: INFO
   # USB-C-kontakten går via en USB-serie-brikke til UART0.
   hardware_uart: UART0
+  # Fanger opp krasjrapporten når den skrives ut ved oppstart.
+  on_message:
+    level: ERROR
+    then:
+      - lambda: |-
+          if (id(g_crash_capture) && strcmp(tag, "esp32.crash") == 0)
+            nivamaler::add_crash_line(nivamaler::st().crash, message);
 
 # Valgfritt: gjør at Home Assistant kan finne skjermen. Den virker uten.
 api:
@@ -180,7 +223,11 @@ esp32_ble_tracker:
             for (const auto &md : x.get_manufacturer_datas()) {
               if (md.uuid == decltype(md.uuid)::from_uint16(nivamaler::RAPT_COMPANY_ID)) {
                 nivamaler::PillReading r;
-                if (!nivamaler::parse_pill(md.data.data(), md.data.size(), r)) continue;
+                if (!nivamaler::parse_pill(md.data.data(), md.data.size(), r)) {
+                  auto &rej = nivamaler::st().pill_reject;
+                  nivamaler::describe_rejected_pill(md.data.data(), md.data.size(), rej, sizeof(rej));
+                  continue;
+                }
                 char addr[24];
                 x.address_str_to(addr);
                 nivamaler::store_pill(x.address_uint64(), addr, r, x.get_rssi(), now);
@@ -319,6 +366,12 @@ text_sensor:
     ssid:
       id: wifi_ssid
       internal: true
+  # Samme rapport på skjermens nettside, så den kan kopieres derfra.
+  - platform: template
+    id: txt_crash
+    name: Siste feil
+    icon: mdi:alert-circle-outline
+    update_interval: never
 
 button:
   - platform: factory_reset
@@ -387,6 +440,15 @@ globals:
     initial_value: "NAN"
 
   # Ikke lagret
+  - id: g_hist_dirty
+    type: bool
+    initial_value: "false"
+  - id: g_crash_capture
+    type: bool
+    initial_value: "false"
+  - id: g_crash_new
+    type: bool         # skjermen startet nettopp på nytt etter en feil
+    initial_value: "false"
   - id: g_temp_c
     type: float
     initial_value: "20.0"
@@ -701,6 +763,25 @@ script:
           lv_label_set_text((lv_obj_t *) id(lbl_graph_left), nivamaler::graph_axis_text(window).c_str());
           lv_label_set_text((lv_obj_t *) id(lbl_graph_mid), nivamaler::graph_axis_text(window / 2).c_str());
 
+  # Rapporten fra siste krasj.
+  - id: show_crash
+    mode: single
+    then:
+      - lvgl.label.update:
+          id: lbl_crash
+          text: !lambda |-
+            const auto &c = nivamaler::st().crash;
+            return c.empty() ? std::string("Ingen feil er registrert.") : c;
+      - lvgl.label.update:
+          id: lbl_crash_info
+          text: !lambda |-
+            char b[120];
+            snprintf(b, sizeof(b), "Versjon ${fw_version}  ·  minne %u kB ledig, minst %u kB  ·  %s",
+                     (unsigned) (heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024),
+                     (unsigned) (heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL) / 1024), id(wifi_ip).state.c_str());
+            return std::string(b);
+      - lvgl.page.show: p_crash
+
   # Lagrer grafen i flash, så den overlever omstart og oppdatering.
   - id: hist_save
     mode: single
@@ -877,6 +958,10 @@ script:
             s += "Temperatur:  " + (hs.seen && hs.r.temp_ok ? nivamaler::fmt1(hs.r.temp_c) + " °C" : std::string("–")) + "\n";
             s += "Batteri i målehodet:  " + (hs.seen && !std::isnan(hs.r.batt_v) ? nivamaler::fmt2(hs.r.batt_v) + " V" : std::string("–")) + "\n";
             s += "Piller hørt:  " + nivamaler::fmt0(pills) + "\n";
+            s += "Forkastet Pill-signal:  " + (nivamaler::st().pill_reject[0] ? std::string(nivamaler::st().pill_reject) : std::string("ingen")) + "\n";
+            s += "Internminne:  " + nivamaler::fmt0(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024) + " kB ledig, minst " +
+                 nivamaler::fmt0(heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL) / 1024) + " kB, største bit " +
+                 nivamaler::fmt0(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL) / 1024) + " kB\n";
             s += "Wi-Fi:  " + (wifi::global_wifi_component->is_connected() ? id(wifi_ssid).state + "  (" + id(wifi_ip).state + ")" : std::string("ikke tilkoblet")) + "\n";
             s += "Signal:  " + nivamaler::fmt0(id(wifi_rssi).state) + " dBm\n";
             s += "Versjon:  ${fw_version}";
@@ -954,9 +1039,15 @@ script:
           const auto &p = nivamaler::st().pills[i];
           if (!p.seen) return;
           id(g_pill) = (id(g_pill) == p.mac) ? 0 : p.mac;
+          id(g_hist_dirty) = nivamaler::st().hist.count > 0;
           nivamaler::st().hist.clear();
           global_preferences->sync();
-      - script.execute: hist_save
+      # Var grafen allerede tom, er det ingenting å lagre.
+      - if:
+          condition:
+            lambda: "return id(g_hist_dirty);"
+          then:
+            - script.execute: hist_save
       - script.execute: refresh_pills
       - script.execute: refresh_dash
 

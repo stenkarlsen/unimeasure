@@ -22,6 +22,12 @@ Virker uten Home Assistant og uten sky. Wi-Fi brukes bare til klokke, oppdaterin
 
 Sett Pillen til **Bluetooth** i oppsettsiden til Pillen. Den dukker da opp under *Innstillinger → Øl og Pill* på skjermen, og du trykker **Velg** på Pillen som ligger i karet. Skjermen lytter bare; den sender ingenting til Pillen.
 
+Forkaster skjermen et signal fra en Pill (for eksempel fordi SG er utenfor 0,900–1,200), står det under *Innstillinger → Diagnose*.
+
+## Hvis skjermen starter på nytt av seg selv
+
+Skjermen viser da siden **Siste feil** med årsak og adresser. Ta et bilde av den. Rapporten ligger også under *Innstillinger → Diagnose → Vis siste feil* og på skjermens nettside. Symbolfilen som trengs for å tolke adressene, ligger som vedlegg til byggingen på GitHub (*Actions → Bygg fastvare → Artifacts*).
+
 ## Nytt øl
 
 Når et nytt øl skal på tanken, trykker du *Innstillinger → Øl og Pill → Nytt øl*. Veiviseren spør hvor ølet kommer fra (Brewfather eller skriv inn selv), OG (kan hoppes over) og mengden på tanken (bare hvis tanken er kalibrert, og kan hoppes over). Når du trykker **Start nytt øl**, starter grafen og dagtelleren på nytt. Forsiden viser da navn, dag, mengde og alkoholprosent.
