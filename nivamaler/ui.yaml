@@ -66,6 +66,7 @@ lvgl:
                       - lvgl.page.is_showing: p_level
                       - lvgl.page.is_showing: p_settings
                       - lvgl.page.is_showing: p_pills
+                      - lvgl.page.is_showing: p_bz
                       - lvgl.page.is_showing: p_points
                       - lvgl.page.is_showing: p_tank
                       - lvgl.page.is_showing: p_target
@@ -91,6 +92,8 @@ lvgl:
       border_width: 1
       radius: 16
       pad_all: 16
+      # Uten denne arver teksten på kortene den nesten svarte fargen i standardtemaet.
+      text_color: 0xF2F5F0
     - id: st_plain
       bg_opa: transp
       border_width: 0
@@ -226,7 +229,7 @@ lvgl:
             id: lbl_dash_title
             x: 24
             y: 11
-            width: 440
+            width: 404
             long_mode: dot
             text: "Gjæringskar"
             text_font: f_l
@@ -240,6 +243,24 @@ lvgl:
             text: ""
             text_font: montserrat_16
             styles: st_muted
+        # Sending til Beerzebub: grønn = sendt, gul = venter i kø, rød = noe må rettes.
+        # Vises bare når ølet på tanken er koblet til et brygg.
+        - button:
+            id: btn_dash_bz
+            x: 434
+            y: 4
+            width: 44
+            height: 44
+            styles: st_plain
+            radius: 10
+            hidden: true
+            pressed:
+              bg_color: 0x23292C
+              bg_opa: cover
+            on_click:
+              - script.execute: nav_bz
+            widgets:
+              - label: { id: lbl_dash_bz, align: center, text: "\uF093", text_font: montserrat_20 }
         # To ikoner øverst, i samme stil som Wi-Fi-symbolet: dråpen åpner nivåmålingen,
         # tannhjulet åpner innstillingene. Trykkflaten er større enn ikonet.
         - button:
@@ -965,7 +986,7 @@ lvgl:
                   widgets:
                     - label: { x: 4, y: 2, text: "", text_font: montserrat_28 }
                     - label: { x: 4, y: 48, text: "Skjerm", text_font: f_m }
-                    - label: { x: 4, y: 74, text: "Lysstyrke og demping", text_font: f_s, styles: st_muted }
+                    - label: { x: 4, y: 74, text: "Lys, demping, vending", text_font: f_s, styles: st_muted }
               - button:
                   grid_cell_row_pos: 2
                   grid_cell_column_pos: 0
@@ -1015,11 +1036,14 @@ lvgl:
                   on_click:
                     - lambda: "id(g_confirm_action) = 1;"
                     - lvgl.label.update:
+                        id: lbl_confirm_yes
+                        text: "Ja, slett"
+                    - lvgl.label.update:
                         id: lbl_confirm_title
                         text: "Tilbakestille alt?"
                     - lvgl.label.update:
                         id: lbl_confirm_text
-                        text: "Dette sletter kalibreringen, tankoppsettet, Pill-valgene og Wi-Fi. Skjermen starter på nytt med oppstartsveiviseren."
+                        text: "Dette sletter kalibreringen, tankoppsettet, Pill-valgene, nøklene og Wi-Fi. Skjermen starter på nytt med oppstartsveiviseren."
                     - lvgl.page.show: p_confirm
                   widgets:
                     - label: { x: 4, y: 2, text: "", text_font: montserrat_28, text_color: 0xFF7A7A }
@@ -1407,6 +1431,9 @@ lvgl:
             on_click:
               - lambda: "id(g_confirm_action) = 2;"
               - lvgl.label.update:
+                  id: lbl_confirm_yes
+                  text: "Ja, slett"
+              - lvgl.label.update:
                   id: lbl_confirm_title
                   text: "Slette alle punkter?"
               - lvgl.label.update:
@@ -1772,9 +1799,24 @@ lvgl:
             widgets:
               - label: { align: center, text: "", text_font: montserrat_20 }
 
+        - label: { x: 24, y: 332, text: "Vend skjermen", text_font: f_m }
+        - label: { x: 24, y: 360, text: "Hvis skjermen henger opp ned", text_font: f_s, styles: st_muted }
+        - button:
+            x: 420
+            y: 320
+            width: 356
+            height: 60
+            styles: st_btn_sec
+            on_click:
+              - script.execute:
+                  id: set_flip
+                  flipped: !lambda "return !id(g_flip);"
+            widgets:
+              - label: { align: center, text: "Snu 180°", text_font: f_btn }
+
         - label:
             x: 24
-            y: 334
+            y: 408
             width: 752
             long_mode: wrap
             text: "Skjermen står alltid på, så du ser gjæringen med et blikk. Trykk hvor som helst for fullt lys igjen."
@@ -2024,7 +2066,13 @@ lvgl:
                   height: 64
                   styles: st_btn_sec
                   on_click:
-                    - lvgl.page.show: p_settings
+                    - if:
+                        condition:
+                          lambda: "return id(g_confirm_action) == 3;"
+                        then:
+                          - script.execute: nav_bz
+                        else:
+                          - lvgl.page.show: p_settings
                   widgets:
                     - label: { align: center, text: "Avbryt", text_font: f_btn }
               - button:
@@ -2039,15 +2087,23 @@ lvgl:
                           lambda: "return id(g_confirm_action) == 1;"
                         then:
                           - button.press: btn_factory_reset
-                        else:
+                    - if:
+                        condition:
+                          lambda: "return id(g_confirm_action) == 2;"
+                        then:
                           - lambda: |-
                               id(g_cal_n) = 0;
                               id(g_last_vol) = NAN;
                               global_preferences->sync();
                           - script.execute: refresh_all
                           - lvgl.page.show: p_settings
+                    - if:
+                        condition:
+                          lambda: "return id(g_confirm_action) == 3;"
+                        then:
+                          - script.execute: bz_end
                   widgets:
-                    - label: { align: center, text: "Ja, slett", text_font: f_btn }
+                    - label: { id: lbl_confirm_yes, align: center, text: "Ja, slett", text_font: f_btn }
 
     # ================= OPPSTART 1: VELKOMMEN =================
     - id: p_onb1
@@ -2395,7 +2451,7 @@ lvgl:
         - button:
             x: 24
             y: 394
-            width: 370
+            width: 280
             height: 68
             styles: st_btn_sec
             on_click:
@@ -2411,15 +2467,25 @@ lvgl:
               - label:
                   id: lbl_name
                   align: center
-                  width: 330
+                  width: 244
                   long_mode: dot
                   text_align: center
                   text: "Gi ølet et navn"
                   text_font: f_btn
         - button:
-            x: 406
+            x: 316
             y: 394
-            width: 370
+            width: 218
+            height: 68
+            styles: st_btn_sec
+            on_click:
+              - script.execute: nav_bz
+            widgets:
+              - label: { align: center, text: "Beerzebub", text_font: f_btn }
+        - button:
+            x: 546
+            y: 394
+            width: 230
             height: 68
             styles: st_btn_pri
             on_click:
@@ -2629,6 +2695,186 @@ lvgl:
             widgets:
               - label: { align: center, text: "Hent på nytt", text_font: f_btn }
 
+    # ================= BEERZEBUB: STATUS =================
+    - id: p_bz
+      styles: st_page
+      scrollable: false
+      widgets:
+        - button:
+            x: 12
+            y: 4
+            width: 44
+            height: 44
+            styles: st_plain
+            on_click:
+              - lvgl.page.show: p_pills
+            widgets:
+              - label: { align: center, text: "\uF053", text_font: montserrat_20 }
+        - label: { x: 64, y: 13, text: "Beerzebub", text_font: f_l }
+        - obj: { x: 0, y: 52, width: 800, height: 1, styles: st_divider }
+        - obj:
+            x: 24
+            y: 68
+            width: 752
+            height: 104
+            styles: st_card
+            scrollable: false
+            widgets:
+              - label: { id: lbl_bz_brew, x: 4, y: 0, width: 706, long_mode: dot, text: "", text_font: f_l }
+              - label: { id: lbl_bz_state, x: 4, y: 42, width: 706, long_mode: dot, text: "", text_font: f_s, styles: st_muted }
+        - obj:
+            x: 24
+            y: 184
+            width: 752
+            height: 196
+            styles: st_card
+            widgets:
+              - label:
+                  id: lbl_bz_info
+                  x: 4
+                  y: 0
+                  width: 706
+                  long_mode: wrap
+                  text: ""
+                  text_font: f_s
+                  text_line_space: 10
+        - button:
+            x: 24
+            y: 394
+            width: 370
+            height: 68
+            styles: st_btn_sec
+            on_click:
+              - script.execute: bz_fetch
+            widgets:
+              - label: { align: center, text: "Test tilkobling", text_font: f_btn }
+        - button:
+            x: 406
+            y: 394
+            width: 370
+            height: 68
+            styles: st_btn_sec
+            on_click:
+              - if:
+                  condition:
+                    lambda: "return nivamaler::bz().link.active;"
+                  then:
+                    - lambda: "id(g_confirm_action) = 3;"
+                    - lvgl.label.update:
+                        id: lbl_confirm_yes
+                        text: "Ja, avslutt"
+                    - lvgl.label.update:
+                        id: lbl_confirm_title
+                        text: "Avslutte målingen?"
+                    - lvgl.label.update:
+                        id: lbl_confirm_text
+                        text: "Skjermen slutter å sende målinger til dette ølet. Det som alt venter, blir sendt. Brygget i Beerzebub avsluttes ikke."
+                    - lvgl.page.show: p_confirm
+                  else:
+                    - script.execute:
+                        id: nav_bz_pick
+                        pick_mode: 1
+            widgets:
+              - label: { id: lbl_bz_action, align: center, text: "Velg øl", text_font: f_btn }
+
+    # ================= BEERZEBUB: VELG AKTIVT BRYGG =================
+    - id: p_bz_pick
+      styles: st_page
+      scrollable: false
+      widgets:
+        - button:
+            x: 12
+            y: 4
+            width: 44
+            height: 44
+            styles: st_plain
+            on_click:
+              - script.execute: nav_bz_pick_back
+            widgets:
+              - label: { align: center, text: "\uF053", text_font: montserrat_20 }
+        - label: { id: lbl_bz_pick_title, x: 64, y: 13, text: "Nytt øl  ·  velg øl", text_font: f_l }
+        - obj: { x: 0, y: 52, width: 800, height: 1, styles: st_divider }
+        - label:
+            id: lbl_bz_msg
+            x: 24
+            y: 64
+            width: 752
+            long_mode: wrap
+            text: "Henter aktive brygg fra Beerzebub …"
+            text_font: f_s
+            styles: st_muted
+        - dropdown:
+            id: dd_bz
+            x: 24
+            y: 112
+            width: 752
+            height: 64
+            options:
+              - "Ingen brygg å velge"
+            text_font: f_l
+            text_color: 0xF2F5F0
+            bg_color: 0x121517
+            bg_opa: cover
+            border_color: 0xC8F031
+            border_width: 2
+            radius: 12
+            pad_left: 18
+            pad_right: 18
+            pad_top: 15
+            indicator:
+              text_font: montserrat_20
+            dropdown_list:
+              text_font: f_l
+              text_color: 0xF2F5F0
+              text_line_space: 22
+              bg_color: 0x1C2124
+              bg_opa: cover
+              border_color: 0x2E3538
+              border_width: 2
+              radius: 12
+              pad_all: 18
+              max_height: 280
+              selected:
+                bg_color: 0x2E3538
+                bg_opa: cover
+                text_color: 0xC8F031
+                checked:
+                  bg_color: 0x2E3538
+                  text_color: 0xC8F031
+            on_value:
+              - script.execute: refresh_bz_details
+        - label:
+            id: lbl_bz_details
+            x: 28
+            y: 204
+            width: 744
+            long_mode: wrap
+            text: ""
+            text_font: f_m
+            text_line_space: 12
+            styles: st_muted
+        - button:
+            x: 24
+            y: 394
+            width: 290
+            height: 68
+            styles: st_btn_sec
+            on_click:
+              - script.execute: bz_fetch
+            widgets:
+              - label: { align: center, text: "Hent på nytt", text_font: f_btn }
+        - button:
+            id: btn_bz_next
+            x: 326
+            y: 394
+            width: 450
+            height: 68
+            styles: st_btn_pri
+            on_click:
+              - script.execute: bz_pick_done
+            widgets:
+              - label: { id: lbl_bz_next, align: center, text: "Neste", text_font: f_btn }
+
     # ================= NAVN PÅ ØLET =================
     - id: p_name
       styles: st_page
@@ -2712,12 +2958,26 @@ lvgl:
               - label: { align: center, text: "\uF053", text_font: montserrat_20 }
         - label: { x: 64, y: 13, text: "Nytt øl", text_font: f_l }
         - obj: { x: 0, y: 52, width: 800, height: 1, styles: st_divider }
-        - label: { x: 40, y: 84, text: "Hvor kommer ølet fra?", text_font: f_title }
+        - label: { x: 24, y: 68, text: "Hvor kommer ølet fra?", text_font: f_l }
         - button:
             x: 24
-            y: 150
-            width: 370
-            height: 150
+            y: 112
+            width: 752
+            height: 82
+            styles: st_btn_sec
+            border_color: 0xC8F031
+            on_click:
+              - script.execute:
+                  id: nav_bz_pick
+                  pick_mode: 0
+            widgets:
+              - label: { x: 4, y: 4, text: "Hent fra Beerzebub", text_font: f_btn }
+              - label: { x: 4, y: 34, text: "Velg blant aktive brygg. Målingene fra Pillen sendes dit.", text_font: f_s, styles: st_muted }
+        - button:
+            x: 24
+            y: 204
+            width: 752
+            height: 82
             styles: st_btn_sec
             on_click:
               - lambda: 'id(g_bf_msg) = "";'
@@ -2725,13 +2985,13 @@ lvgl:
               - lvgl.page.show: p_bf
               - script.execute: bf_fetch
             widgets:
-              - label: { x: 4, y: 14, text: "Hent fra Brewfather", text_font: f_l }
-              - label: { x: 4, y: 58, width: 310, long_mode: wrap, text: "Velg blant batchene som gjærer. Navn og OG følger med.", text_font: f_s, styles: st_muted }
+              - label: { x: 4, y: 4, text: "Hent fra Brewfather", text_font: f_btn }
+              - label: { x: 4, y: 34, text: "Velg blant batchene som gjærer. Navn og OG følger med.", text_font: f_s, styles: st_muted }
         - button:
-            x: 406
-            y: 150
-            width: 370
-            height: 150
+            x: 24
+            y: 296
+            width: 752
+            height: 82
             styles: st_btn_sec
             on_click:
               - lambda: "id(g_name_mode) = 1; id(w_src) = 0; id(w_batch) = \"\";"
@@ -2743,8 +3003,8 @@ lvgl:
                   text: ""
               - lvgl.page.show: p_name
             widgets:
-              - label: { x: 4, y: 14, text: "Skriv inn selv", text_font: f_l }
-              - label: { x: 4, y: 58, width: 310, long_mode: wrap, text: "Navn på ølet, og OG hvis du vil se alkoholprosenten.", text_font: f_s, styles: st_muted }
+              - label: { x: 4, y: 4, text: "Skriv inn selv", text_font: f_btn }
+              - label: { x: 4, y: 34, text: "Navn på ølet, og OG hvis du vil se alkoholprosenten.", text_font: f_s, styles: st_muted }
         - button:
             x: 24
             y: 394
