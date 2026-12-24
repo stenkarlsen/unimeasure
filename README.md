@@ -7,7 +7,7 @@ To deler som snakker sammen over Bluetooth:
 
 Én skjerm hører til ett kar. Har du flere kar, får hvert kar sin egen skjerm med egen kalibrering og egen Pill. Det samme målehodet kan brukes på alle karene.
 
-Virker uten Home Assistant og uten sky. Wi-Fi brukes bare til klokke, oppdateringer og (valgfritt) Brewfather.
+Virker uten Home Assistant og uten sky. Wi-Fi brukes bare til klokke, oppdateringer og (valgfritt) Beerzebub og Brewfather.
 
 | Del | Maskinvare |
 |---|---|
@@ -26,13 +26,34 @@ Pillen sender bare en kort stund om gangen, med tiden du har valgt mellom hver s
 
 Pillen regner ut SG fra hvor mye den heller. Flyter den ikke fritt i væske, sender den et meningsløst tall. Da viser skjermen merket **HAR KONTAKT**, temperaturen og «Ikke i væske» der SG ellers står, og sier om Pillen står rett opp, ligger flatt eller står på hodet. Tallet Pillen sendte, står under *Innstillinger → Diagnose*.
 
+## Henge skjermen opp ned
+
+*Innstillinger → Skjerm → Snu 180°* snur bildet og berøringen, så du kan velge hvilken side USB-kabelen kommer ut. Trykk en gang til for å snu tilbake. Skjermen husker valget. Du kan også slå det av og på med **Vend skjermen** på skjermens nettside.
+
 ## Hvis skjermen starter på nytt av seg selv
 
 Skjermen viser da siden **Siste feil** med årsak og adresser. Ta et bilde av den. Rapporten ligger også under *Innstillinger → Diagnose → Vis siste feil* og på skjermens nettside. Symbolfilen som trengs for å tolke adressene, ligger som vedlegg til byggingen på GitHub (*Actions → Bygg fastvare → Artifacts*).
 
 ## Nytt øl
 
-Når et nytt øl skal på tanken, trykker du *Innstillinger → Øl og Pill → Nytt øl*. Veiviseren spør hvor ølet kommer fra (Brewfather eller skriv inn selv), OG (kan hoppes over) og mengden på tanken (bare hvis tanken er kalibrert, og kan hoppes over). Når du trykker **Start nytt øl**, starter grafen og dagtelleren på nytt. Forsiden viser da navn, dag, mengde og alkoholprosent.
+Når et nytt øl skal på tanken, trykker du *Innstillinger → Øl og Pill → Nytt øl*. Veiviseren spør hvor ølet kommer fra (Beerzebub, Brewfather eller skriv inn selv), OG (kan hoppes over) og mengden på tanken (bare hvis tanken er kalibrert, og kan hoppes over). Når du trykker **Start nytt øl**, starter grafen og dagtelleren på nytt. Forsiden viser da navn, dag, mengde og alkoholprosent.
+
+## Beerzebub (valgfritt)
+
+Skjermen kan sende hver nye måling fra Pillen til et brygg i Beerzebub (API v1).
+
+1. Lag en API-nøkkel i Beerzebub under *Innstillinger → Data → Beerzebub API*.
+2. Åpne skjermens IP-adresse i nettleseren (står under *Innstillinger → Diagnose*) og lim nøkkelen inn i **Beerzebub API-nøkkel**. Adressen i **Beerzebub API-adresse** er `https://beerzebub.no/api/v1/` fra start. Skal du bruke et testmiljø, bytter du adressen der. Får du «Fant ikke API-et», prøv den direkte adressen, `https://…/index.php?bz_api=`.
+3. Trykk **Test Beerzebub-tilkobling** på nettsiden, eller *Innstillinger → Øl og Pill → Beerzebub → Test tilkobling* på skjermen.
+4. Når et nytt øl skal på tanken: *Nytt øl → Hent fra Beerzebub*, og velg ølet i nedtrekkslisten. Står ølet alt på tanken, trykker du **Velg øl** på siden *Beerzebub*. Da beholdes grafen og dagtelleren.
+
+Ikonet øverst på forsiden viser hvordan det går: grønt = sendt, grått = venter på første måling, gult = målinger venter i kø, rødt = noe må rettes. Trykk på det for å se detaljene.
+
+- **Uten nett:** inntil 720 målinger venter i kø og sendes med det opprinnelige tidspunktet. Køen lagres i flash høyst hvert 5. minutt, så et strømbrudd kan koste de siste minuttene.
+- **Avslutte:** *Beerzebub → Avslutt måling* stopper sendingen. Brygget i Beerzebub røres ikke. Starter du et nytt øl, stopper sendingen til det forrige av seg selv.
+- **Avsluttes brygget i Beerzebub,** stopper skjermen og sier fra. Målinger som ventet på det brygget, forkastes.
+- **Bytter du til en annen server,** må du velge øl på nytt, for en brygg-ID gjelder bare på serveren den kom fra.
+- Nøkkelen sendes bare over https. Den vises ikke igjen på nettsiden og skrives ikke i loggen.
 
 ## Brewfather (valgfritt)
 
@@ -57,6 +78,7 @@ GitHub Actions bygger begge fastvarene og legger dem ut på GitHub Pages. Veggsk
 | `nivamaler/ui.yaml` | Alle skjermbildene |
 | `malehode.yaml` | Målehodet: sensorer, batterimåling og Bluetooth-sending |
 | `nivamaler/nivamaler.h` | Felles kode: kalibrering, tolking av Pill og målehode, graf |
+| `nivamaler/beerzebub.h` | Beerzebub: kø, duplikater, feilhåndtering og tekster |
 | `nivamaler/fonts/` | Space Grotesk (SIL Open Font License) |
 | `static/index.html` | Installasjonssiden |
 | `.github/workflows/build.yml` | Bygging og publisering |

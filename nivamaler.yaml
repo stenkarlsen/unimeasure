@@ -29,13 +29,19 @@ esphome:
     version: ${fw_version}
   includes:
     - nivamaler/nivamaler.h
+    - nivamaler/beerzebub.h
   on_shutdown:
     - then:
         - script.execute: hist_save
         - script.execute: pill_save
+        - script.execute:
+            id: bz_save
+            shutdown: true
   on_boot:
     - priority: -100
       then:
+        # Henger skjermen opp ned, snus bildet før noe vises.
+        - script.execute: apply_flip
         # Henter grafen som ble lagret før forrige omstart.
         - lambda: |-
             auto &h = nivamaler::st().hist;
@@ -46,6 +52,16 @@ esphome:
             nivamaler::SavedPill sp;
             ESPPreferenceObject pref = global_preferences->make_preference(sizeof(sp), fnv1_hash("unimeasure_pill_v1"));
             if (pref.load(&sp)) nivamaler::restore_pill(sp, id(g_pill));
+        # Brygget som er valgt i Beerzebub, og målinger som ikke var sendt da skjermen ble slått av.
+        - lambda: |-
+            auto &b = nivamaler::bz();
+            ESPPreferenceObject pl = global_preferences->make_preference(sizeof(nivamaler::BzLink), fnv1_hash("unimeasure_bz_link_v1"));
+            if (!pl.load(&b.link) || !b.link.valid()) b.link = nivamaler::BzLink{};
+            ESPPreferenceObject pq = global_preferences->make_preference(sizeof(nivamaler::BzQueue), fnv1_hash("unimeasure_bz_queue_v1"));
+            if (!pq.load(&b.queue) || !b.queue.valid()) b.queue.clear();
+            b.saved_count = b.queue.count;
+            b.queue.drop_no_clock();
+            id(g_bz_ready) = true;
         # Startet skjermen på nytt etter en feil? Ta vare på rapporten og vis den, så den kan tas bilde av.
         - lambda: |-
             auto &s = nivamaler::st();
@@ -133,8 +149,8 @@ logger:
 api:
   reboot_timeout: 0s
 
-# Liten nettside på skjermens IP-adresse. Her kan man lime inn Brewfather-ID
-# og skrive navn på karet fra PC eller mobil.
+# Liten nettside på skjermens IP-adresse. Her kan man lime inn nøkkelen til Beerzebub,
+# ID-ene fra Brewfather og skrive navn på ølet fra PC eller mobil.
 web_server:
   port: 80
   local: true
@@ -250,6 +266,10 @@ esp32_ble_tracker:
                 if (x.address_uint64() == id(g_pill) &&
                     (id(g_pill_saved_ms) == 0 || (uint32_t) (now - id(g_pill_saved_ms)) > 10 * 60 * 1000))
                   id(pill_save).execute();
+                // Pillen gjentar samme måling mange ganger. Bare nye målinger går til Beerzebub.
+                if (x.address_uint64() == id(g_pill) &&
+                    nivamaler::bz().detector.is_new(md.data.data(), md.data.size(), r.extra, now))
+                  id(bz_measured).execute();
               } else if (md.uuid == decltype(md.uuid)::from_uint16(nivamaler::HEAD_COMPANY_ID)) {
                 nivamaler::HeadReading h;
                 if (!nivamaler::parse_head(md.data.data(), md.data.size(), h)) continue;
@@ -376,6 +396,57 @@ text:
     restore_value: true
     mode: text
     max_length: 48
+  # Beerzebub. Nøkkelen lages i Beerzebub -> Innstillinger -> Data -> Beerzebub API.
+  # Den vises aldri igjen på nettsiden og skrives ikke i loggen.
+  - platform: template
+    id: txt_bz_url
+    name: Beerzebub API-adresse
+    icon: mdi:web
+    optimistic: true
+    restore_value: true
+    initial_value: "https://beerzebub.no/api/v1/"
+    mode: text
+    max_length: 120
+    on_value:
+      - script.execute: bz_config_changed
+  - platform: template
+    id: txt_bz_key
+    name: Beerzebub API-nøkkel
+    icon: mdi:key
+    optimistic: true
+    restore_value: true
+    mode: password
+    max_length: 250
+    on_value:
+      - script.execute: bz_config_changed
+
+switch:
+  # Samme valg som «Snu 180°» under Innstillinger -> Skjerm, i tilfelle det er vanskelig å trykke.
+  - platform: template
+    id: sw_flip
+    name: Vend skjermen
+    icon: mdi:rotate-3d-variant
+    # Valget lagres i g_flip. Uten denne ville bryteren slått seg av ved hver oppstart.
+    restore_mode: DISABLED
+    lambda: "return id(g_flip);"
+    turn_on_action:
+      - script.execute:
+          id: set_flip
+          flipped: true
+    turn_off_action:
+      - script.execute:
+          id: set_flip
+          flipped: false
+  - platform: template
+    id: sw_bz
+    name: Beerzebub-integrasjon
+    icon: mdi:cloud-upload
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_ON
+    on_turn_on:
+      - script.execute: bz_config_changed
+    on_turn_off:
+      - script.execute: bz_config_changed
 
 text_sensor:
   - platform: wifi_info
@@ -391,8 +462,35 @@ text_sensor:
     name: Siste feil
     icon: mdi:alert-circle-outline
     update_interval: never
+  # Status for Beerzebub på nettsiden. De samme tekstene står på siden «Beerzebub» på skjermen.
+  - platform: template
+    id: ts_bz_conn
+    name: Beerzebub tilkobling
+    icon: mdi:cloud-check
+    update_interval: never
+  - platform: template
+    id: ts_bz_brew
+    name: Beerzebub brygg
+    icon: mdi:beer
+    update_interval: never
+  - platform: template
+    id: ts_bz_last
+    name: Beerzebub siste overføring
+    icon: mdi:clock-check-outline
+    update_interval: never
+  - platform: template
+    id: ts_bz_error
+    name: Beerzebub siste feilmelding
+    icon: mdi:alert-circle-outline
+    update_interval: never
 
 button:
+  - platform: template
+    id: btn_bz_test
+    name: Test Beerzebub-tilkobling
+    icon: mdi:connection
+    on_press:
+      - script.execute: bz_fetch
   - platform: factory_reset
     id: btn_factory_reset
     internal: true
@@ -441,6 +539,10 @@ globals:
     type: int          # hvor langt tilbake grafen viser: 0 = 1 døgn, 1 = 3 døgn, 2 = 1 uke, 3 = 2 uker, 4 = hele ølet
     restore_value: true
     initial_value: "2"
+  - id: g_flip
+    type: bool         # true = bildet er snudd 180 grader
+    restore_value: true
+    initial_value: "false"
   - id: g_pill
     type: uint64_t     # Bluetooth-adressen til Pillen i dette karet, 0 = ingen
     restore_value: true
@@ -461,6 +563,18 @@ globals:
   # Ikke lagret
   - id: g_pill_saved_ms
     type: uint32_t     # når siste måling fra Pillen ble lagret, 0 = ikke siden oppstart
+    initial_value: "0"
+  - id: g_bz_ready
+    type: bool         # valget og køen til Beerzebub er hentet fra flash
+    initial_value: "false"
+  - id: g_bz_can_fetch
+    type: bool
+    initial_value: "false"
+  - id: g_bz_pick
+    type: int          # brygget som er valgt i nedtrekkslisten, -1 = ingen
+    initial_value: "-1"
+  - id: g_bz_pick_mode
+    type: int          # 0 = i veiviseren «Nytt øl», 1 = koble til ølet som alt står på tanken
     initial_value: "0"
   - id: g_hist_dirty
     type: bool
@@ -505,7 +619,7 @@ globals:
     type: int          # 0 = vanlig, 1 = kalibreringspunkt, 2 = tom tank, 3 = mengde i «Nytt øl»
     initial_value: "0"
   - id: g_confirm_action
-    type: int          # 1 = tilbakestill alt, 2 = slett punkter
+    type: int          # 1 = tilbakestill alt, 2 = slett punkter, 3 = avslutt måling til Beerzebub
     initial_value: "0"
   - id: g_dimmed
     type: bool
@@ -516,10 +630,12 @@ globals:
     type: std::string
   # Veiviseren «Nytt øl» samler valgene her. De tas først i bruk når man trykker «Start nytt øl».
   - id: w_src
-    type: int          # 0 = skrevet inn selv, 1 = hentet fra Brewfather
+    type: int          # 0 = skrevet inn selv, 1 = hentet fra Brewfather, 2 = hentet fra Beerzebub
     initial_value: "0"
   - id: w_name
     type: std::string
+  - id: w_name_full
+    type: std::string  # navnet i Beerzebub, uten avkorting til forsiden
   - id: w_batch
     type: std::string
   - id: w_og
@@ -668,6 +784,24 @@ script:
             if (std::isnan(id(g_last_vol)) || id(g_target) <= 0) return 0;
             return (int) std::min(100.0f, id(g_last_vol) / id(g_target) * 100.0f);
 
+  # Snur bildet og berøringen 180 grader når skjermen henger andre veien.
+  - id: apply_flip
+    mode: single
+    then:
+      - lvgl.display.set_rotation: !lambda "return id(g_flip) ? 180 : 0;"
+
+  - id: set_flip
+    mode: restart
+    parameters:
+      flipped: bool
+    then:
+      - lambda: "id(g_flip) = flipped;"
+      - script.execute: apply_flip
+      # Skjermen blir gjerne koblet fra strømmen rett etterpå for å henges opp på nytt, så valget
+      # lagres med en gang. Verdien plukkes opp av ESPHome én gang i sekundet, derfor ventetiden.
+      - delay: 1500ms
+      - lambda: "global_preferences->sync();"
+
   # Oppdaterer alt som vises.
   - id: refresh_all
     mode: queued
@@ -681,6 +815,7 @@ script:
       - script.execute: refresh_settings_pages
       - script.execute: refresh_pills
       - script.execute: refresh_bf
+      - script.execute: refresh_bz
       - script.execute: refresh_update_page
 
   - id: refresh_status
@@ -1116,6 +1251,7 @@ script:
           id(g_pill) = (id(g_pill) == p.mac) ? 0 : p.mac;
           id(g_hist_dirty) = nivamaler::st().hist.count > 0;
           nivamaler::st().hist.clear();
+          nivamaler::bz().detector = nivamaler::BzDetector{};
           global_preferences->sync();
       # Var grafen allerede tom, er det ingenting å lagre.
       - if:
@@ -1276,6 +1412,12 @@ script:
           id: lbl_new_hint
           text: !lambda |-
             std::string s = "Grafen og dagtelleren starter på nytt. Pillen og kalibreringen beholdes.";
+            if (id(w_src) == 2) {
+              s += "\nMålingene fra Pillen sendes til dette brygget i Beerzebub.";
+              if (id(g_pill) == 0) s += " Husk å velge Pill under Øl og Pill.";
+            } else if (nivamaler::bz().link.active) {
+              s += "\nSendingen til Beerzebub for «" + std::string(nivamaler::bz().link.name) + "» avsluttes.";
+            }
             if (!id(txt_bf_id).state.empty()) s += "\nFor logg i Brewfather må du selv trykke Attach på skjermen inne på batchen der.";
             return s;
       - lvgl.page.show: p_new_done
@@ -1295,7 +1437,11 @@ script:
           auto t = id(sntp_time).now();
           id(g_start_epoch) = t.is_valid() ? (uint32_t) t.timestamp : 0;
           nivamaler::st().hist.clear();
-          global_preferences->sync();
+          // Et nytt øl på tanken skal aldri havne på brygget som sto der før.
+          auto &b = nivamaler::bz();
+          if (id(w_src) == 2) nivamaler::bz_set_link(b, nivamaler::bz_server(nivamaler::bz_base_url(id(txt_bz_url).state)), id(w_batch), id(w_name_full));
+          else if (b.link.active) nivamaler::bz_end_link(b, nivamaler::BZ_END_USER);
+      - script.execute: bz_link_save
       - script.execute: hist_save
       - script.execute: refresh_all
       - lvgl.page.show: p_main
@@ -1362,6 +1508,373 @@ script:
             - lvgl.page.show: p_new1
           else:
             - lvgl.page.show: p_pills
+
+  # ---------- Beerzebub ----------
+  # Innstillingene er endret på nettsiden. Kjører også når de hentes fram ved oppstart.
+  - id: bz_config_changed
+    mode: single
+    then:
+      - lambda: |-
+          if (!id(g_bz_ready)) return;
+          auto &b = nivamaler::bz();
+          b.retry_now();
+          b.conn = "Ikke testet ennå";
+          b.conn_ok = false;
+          b.brew_count = 0;
+          global_preferences->sync();
+          id(refresh_bz).execute();
+
+  # Henter aktive brygg. Brukes både til nedtrekkslisten og til «Test tilkobling».
+  - id: bz_fetch
+    mode: single
+    then:
+      - lambda: |-
+          auto &b = nivamaler::bz();
+          b.brew_count = 0;
+          std::string ip = id(wifi_ip).state;
+          std::string where = ip.empty() ? std::string("skjermens nettside") : "http://" + ip;
+          if (!id(sw_bz).state) b.list_msg = "Beerzebub er slått av. Slå det på på " + where;
+          else if (nivamaler::bz_clean_key(id(txt_bz_key).state).empty()) b.list_msg = "Lim inn API-nøkkelen fra Beerzebub på " + where;
+          else if (nivamaler::bz_base_url(id(txt_bz_url).state).empty()) b.list_msg = "API-adressen er ikke gyldig. Den må starte med https://. Rett den på " + where;
+          else if (!wifi::global_wifi_component->is_connected()) b.list_msg = "Skjermen er ikke på Wi-Fi. Koble til under Innstillinger og prøv igjen.";
+          else b.list_msg = "";
+          id(g_bz_can_fetch) = b.list_msg.empty();
+          if (id(g_bz_can_fetch)) b.list_msg = "Henter aktive brygg fra Beerzebub …";
+          else b.conn_ok = false;
+          b.conn = b.list_msg;
+      - script.execute: refresh_bz
+      - script.execute: refresh_bz_pick
+      - if:
+          condition:
+            lambda: "return id(g_bz_can_fetch);"
+          then:
+            - delay: 150ms
+            # Bluetooth-lyttingen hviler mens listen hentes.
+            - esp32_ble_tracker.stop_scan:
+            - http_request.get:
+                url: !lambda 'return nivamaler::bz_endpoint(nivamaler::bz_base_url(id(txt_bz_url).state), "getBrew", "status=fermenting");'
+                request_headers:
+                  Accept: application/json
+                  Authorization: !lambda |-
+                    static std::string auth;
+                    auth = "Bearer " + nivamaler::bz_clean_key(id(txt_bz_key).state);
+                    return auth.c_str();
+                capture_response: true
+                max_response_buffer_size: 24kB
+                on_response:
+                  then:
+                    - lambda: |-
+                        auto &b = nivamaler::bz();
+                        int code = response->status_code;
+                        std::string err;
+                        bool ok = false;
+                        {
+                          JsonDocument doc = json::parse_json(body);
+                          JsonObject root = doc.as<JsonObject>();
+                          if (!root.isNull()) {
+                            err = root["error"] | "";
+                            JsonArray arr = root["brews"].as<JsonArray>();
+                            if (code == 200 && (root["success"] | false) && !arr.isNull()) {
+                              nivamaler::bz_parse_brews(arr, b);
+                              ok = true;
+                            }
+                          }
+                        }
+                        b.conn_ok = ok;
+                        if (ok) {
+                          b.conn = "Tilkoblet  ·  " + nivamaler::fmt0(b.brew_count) + (b.brew_count == 1 ? " aktivt brygg" : " aktive brygg");
+                          b.list_msg = b.brew_count == 0 ? "Ingen aktive brygg i Beerzebub. Start brygget der først, og hent på nytt."
+                                                         : "Velg ølet som står på denne tanken.";
+                          // Virker tilkoblingen, er det ingen grunn til å vente med det som ligger i kø.
+                          b.retry_now();
+                        } else {
+                          b.conn = nivamaler::bz_error_text(code, err);
+                          b.list_msg = b.conn;
+                          b.error = b.conn;
+                          auto t = id(sntp_time).now();
+                          b.error_epoch = t.is_valid() ? (uint32_t) t.timestamp : 0;
+                        }
+                on_error:
+                  then:
+                    - lambda: |-
+                        auto &b = nivamaler::bz();
+                        b.conn = b.list_msg = b.error = nivamaler::bz_error_text(0, "");
+                        b.conn_ok = false;
+                        auto t = id(sntp_time).now();
+                        b.error_epoch = t.is_valid() ? (uint32_t) t.timestamp : 0;
+            - esp32_ble_tracker.start_scan:
+                continuous: true
+            - script.execute: refresh_bz
+            - script.execute: refresh_bz_pick
+
+  # Fyller nedtrekkslisten. Er det bare ett aktivt brygg, er det valgt på forhånd.
+  - id: refresh_bz_pick
+    mode: queued
+    max_runs: 3
+    then:
+      - lambda: |-
+          auto &b = nivamaler::bz();
+          std::string opts;
+          if (b.brew_count != 1) opts = b.brew_count == 0 ? "Ingen brygg å velge" : "Velg øl …";
+          for (int i = 0; i < b.brew_count; i++) {
+            if (!opts.empty()) opts += "\n";
+            opts += nivamaler::bz_option(b.brews[i]);
+          }
+          lv_dropdown_close(id(dd_bz)->obj);
+          lv_dropdown_set_options(id(dd_bz)->obj, opts.c_str());
+          lv_dropdown_set_selected(id(dd_bz)->obj, 0);
+          lv_label_set_text((lv_obj_t *) id(lbl_bz_msg), b.list_msg.c_str());
+          id(refresh_bz_details).execute();
+
+  - id: refresh_bz_details
+    mode: queued
+    max_runs: 3
+    then:
+      - lambda: |-
+          auto &b = nivamaler::bz();
+          int i = (int) lv_dropdown_get_selected(id(dd_bz)->obj) - (b.brew_count == 1 ? 0 : 1);
+          bool ok = i >= 0 && i < b.brew_count;
+          id(g_bz_pick) = ok ? i : -1;
+          lv_label_set_text((lv_obj_t *) id(lbl_bz_details), ok ? nivamaler::bz_details(b.brews[i]).c_str() : "");
+          lv_label_set_text((lv_obj_t *) id(lbl_bz_next), id(g_bz_pick_mode) == 1 ? "Koble til" : "Neste");
+          lv_label_set_text((lv_obj_t *) id(lbl_bz_pick_title), id(g_bz_pick_mode) == 1 ? "Beerzebub  ·  velg øl" : "Nytt øl  ·  velg øl");
+          // Knappen er grå til et øl er valgt. bz_pick_done gjør ingenting før det.
+          lv_obj_set_style_bg_color((lv_obj_t *) id(btn_bz_next), lv_color_hex(ok ? 0xC8F031 : 0x1C2124), 0);
+          lv_obj_set_style_text_color((lv_obj_t *) id(btn_bz_next), lv_color_hex(ok ? 0x0B0D0C : 0x5C666A), 0);
+
+  # «Neste» i veiviseren, eller «Koble til» når ølet alt står på tanken.
+  - id: bz_pick_done
+    mode: single
+    then:
+      - lambda: |-
+          auto &b = nivamaler::bz();
+          int i = id(g_bz_pick);
+          if (i < 0 || i >= b.brew_count) return;
+          const auto &x = b.brews[i];
+          if (id(g_bz_pick_mode) == 0) {
+            id(w_src) = 2;
+            id(w_batch) = x.id;
+            id(w_name_full) = x.name;
+            id(w_name) = nivamaler::utf8_trim(x.name, 26);
+            id(w_og) = x.og;
+            id(new_volume_step).execute();
+            return;
+          }
+          // Grafen og dagtelleren beholdes. Bare navnet og OG følger med fra Beerzebub.
+          nivamaler::bz_set_link(b, nivamaler::bz_server(nivamaler::bz_base_url(id(txt_bz_url).state)), x.id, x.name);
+          if (!x.name.empty()) {
+            auto c = id(txt_name).make_call();
+            c.set_value(nivamaler::utf8_trim(x.name, 26));
+            c.perform();
+          }
+          if (!std::isnan(x.og)) id(g_bf_og) = x.og;
+          id(bz_link_save).execute();
+          id(refresh_all).execute();
+          id(nav_bz).execute();
+
+  - id: nav_bz
+    then:
+      - script.execute: refresh_bz
+      - lvgl.page.show: p_bz
+
+  - id: nav_bz_pick
+    parameters:
+      pick_mode: int
+    then:
+      - lambda: "id(g_bz_pick_mode) = pick_mode;"
+      - lvgl.page.show: p_bz_pick
+      - script.execute: bz_fetch
+
+  - id: nav_bz_pick_back
+    then:
+      - if:
+          condition:
+            lambda: "return id(g_bz_pick_mode) == 1;"
+          then:
+            - script.execute: nav_bz
+          else:
+            - lvgl.page.show: p_new1
+
+  # Avslutter målingen til det valgte brygget. Det som alt ligger i kø, sendes fortsatt.
+  # Brygget i Beerzebub røres ikke.
+  - id: bz_end
+    mode: single
+    then:
+      - lambda: "nivamaler::bz_end_link(nivamaler::bz(), nivamaler::BZ_END_USER);"
+      - script.execute: bz_link_save
+      - script.execute: nav_bz
+
+  - id: bz_link_save
+    mode: single
+    then:
+      - lambda: |-
+          ESPPreferenceObject pref = global_preferences->make_preference(sizeof(nivamaler::BzLink), fnv1_hash("unimeasure_bz_link_v1"));
+          pref.save(&nivamaler::bz().link);
+          global_preferences->sync();
+
+  # Køen lagres bare når noe ikke har kommet fram, og høyst hvert 5. minutt.
+  - id: bz_save
+    mode: single
+    parameters:
+      shutdown: bool
+    then:
+      - lambda: |-
+          auto &b = nivamaler::bz();
+          uint32_t now = millis();
+          if (!id(g_bz_ready) || !nivamaler::bz_should_save(b, now, shutdown)) return;
+          ESPPreferenceObject pref = global_preferences->make_preference(sizeof(nivamaler::BzQueue), fnv1_hash("unimeasure_bz_queue_v1"));
+          pref.save(&b.queue);
+          global_preferences->sync();
+          nivamaler::bz_mark_saved(b, now);
+
+  # Kalles for hver ny måling fra Pillen i karet.
+  - id: bz_measured
+    mode: single
+    then:
+      - lambda: |-
+          nivamaler::PillState *p = nivamaler::find_pill(id(g_pill));
+          if (p == nullptr || p->restored) return;
+          auto t = id(sntp_time).now();
+          nivamaler::bz_measure(nivamaler::bz(), id(sw_bz).state, nivamaler::bz_server(nivamaler::bz_base_url(id(txt_bz_url).state)),
+                                p->r, t.is_valid() ? (uint32_t) t.timestamp : 0, millis());
+
+  # Sender eldste måling i køen, hvis det er noe å sende og det ikke skal ventes.
+  - id: bz_tick
+    mode: single
+    then:
+      - lambda: |-
+          auto &b = nivamaler::bz();
+          uint32_t now = millis();
+          auto t = id(sntp_time).now();
+          if (!t.is_valid()) return;
+          if (b.queue.set_clock((uint32_t) t.timestamp, now)) b.dirty = true;
+          if (!id(sw_bz).state || b.queue.count == 0 || !b.wait_over(now)) return;
+          if (id(bz_send).is_running() || id(bz_fetch).is_running()) return;
+          if (!wifi::global_wifi_component->is_connected()) return;
+          if (nivamaler::bz_clean_key(id(txt_bz_key).state).empty()) return;
+          uint32_t server = nivamaler::bz_server(nivamaler::bz_base_url(id(txt_bz_url).state));
+          if (server == 0 || !nivamaler::bz_take_next(b, server)) return;
+          id(bz_send).execute();
+
+  - id: bz_send
+    mode: single
+    then:
+      - http_request.post:
+          url: !lambda 'return nivamaler::bz_endpoint(nivamaler::bz_base_url(id(txt_bz_url).state), "updateFermentation");'
+          timeout: 8s
+          request_headers:
+            Content-Type: application/json
+            Accept: application/json
+            Authorization: !lambda |-
+              static std::string auth;
+              auth = "Bearer " + nivamaler::bz_clean_key(id(txt_bz_key).state);
+              return auth.c_str();
+          collect_headers:
+            - retry-after
+          json: |-
+            const auto &b = nivamaler::bz();
+            uint8_t mac[6];
+            get_mac_address_raw(mac);
+            char dev[24];
+            snprintf(dev, sizeof(dev), "unimeasure-%02x%02x%02x", mac[3], mac[4], mac[5]);
+            root["brewId"] = b.inflight_id;
+            root["deviceId"] = std::string(dev);
+            if (b.inflight.sg != 0) root["sg"] = b.inflight.sg / 10000.0;
+            if (b.inflight.temp != INT16_MIN) root["temperature"] = b.inflight.temp / 100.0;
+            root["timestamp"] = nivamaler::bz_timestamp(b.inflight.epoch);
+          capture_response: true
+          max_response_buffer_size: 2kB
+          on_response:
+            then:
+              - lambda: |-
+                  std::string err;
+                  bool ok = false;
+                  {
+                    JsonDocument doc = json::parse_json(body);
+                    JsonObject root = doc.as<JsonObject>();
+                    if (!root.isNull()) {
+                      ok = root["success"] | false;
+                      err = root["error"] | "";
+                    }
+                  }
+                  auto t = id(sntp_time).now();
+                  bool stopped = nivamaler::bz_finish(nivamaler::bz(), response->status_code, ok, err,
+                                                      nivamaler::bz_retry_after_ms(response->get_response_header("retry-after")),
+                                                      millis(), t.is_valid() ? (uint32_t) t.timestamp : 0);
+                  if (stopped) id(bz_link_save).execute();
+          on_error:
+            then:
+              - lambda: |-
+                  auto t = id(sntp_time).now();
+                  nivamaler::bz_finish(nivamaler::bz(), 0, false, "", 0, millis(), t.is_valid() ? (uint32_t) t.timestamp : 0);
+      - script.execute: refresh_bz
+
+  # Ikonet på forsiden, siden «Beerzebub» og statusen på nettsiden.
+  - id: refresh_bz
+    mode: queued
+    max_runs: 3
+    then:
+      - lambda: |-
+          auto &b = nivamaler::bz();
+          bool on = id(sw_bz).state;
+          bool has_key = !nivamaler::bz_clean_key(id(txt_bz_key).state).empty();
+          uint32_t server = nivamaler::bz_server(nivamaler::bz_base_url(id(txt_bz_url).state));
+
+          nivamaler::BzLight light = nivamaler::bz_light(b, on, server, has_key);
+          uint32_t color = light == nivamaler::BZ_LIGHT_OK ? 0xC8F031 : light == nivamaler::BZ_LIGHT_QUEUE ? 0xF7C04A :
+                           light == nivamaler::BZ_LIGHT_ERROR ? 0xFF7A7A : 0x9AA39D;
+          if (light == nivamaler::BZ_LIGHT_OFF) lv_obj_add_flag((lv_obj_t *) id(btn_dash_bz), LV_OBJ_FLAG_HIDDEN);
+          else lv_obj_remove_flag((lv_obj_t *) id(btn_dash_bz), LV_OBJ_FLAG_HIDDEN);
+          lv_obj_set_style_text_color((lv_obj_t *) id(lbl_dash_bz), lv_color_hex(color), 0);
+
+          auto when = [](uint32_t e) -> std::string {
+            if (e == 0) return "";
+            return ESPTime::from_epoch_local((time_t) e).strftime("%d.%m. kl. %H:%M");
+          };
+
+          // Tilkobling
+          std::string ip = id(wifi_ip).state;
+          std::string conn;
+          if (!on) conn = "Slått av på skjermens nettside";
+          else if (!has_key) conn = "Mangler API-nøkkel. Lim den inn på " + (ip.empty() ? std::string("skjermens nettside") : "http://" + ip);
+          else if (server == 0) conn = "Ugyldig API-adresse. Den må starte med https://";
+          else if (!wifi::global_wifi_component->is_connected()) conn = "Venter på Wi-Fi";
+          else conn = b.conn.empty() ? std::string("Ikke testet ennå") : b.conn;
+
+          // Brygget
+          std::string brew, state;
+          bool linked = b.link.id[0] != 0;
+          if (!linked || b.link.ended == nivamaler::BZ_END_USER) {
+            brew = "Ikke koblet til noe øl";
+            state = linked ? "Målingen til «" + std::string(b.link.name) + "» er avsluttet." : "Velg øl for å sende målingene fra Pillen.";
+          } else {
+            brew = b.link.name[0] ? std::string(b.link.name) : "Brygg " + std::string(b.link.id);
+            if (b.link.ended == nivamaler::BZ_END_NOT_ACTIVE) state = "Brygget er avsluttet i Beerzebub. Sendingen er stoppet.";
+            else if (b.link.ended == nivamaler::BZ_END_NOT_FOUND) state = "Brygget finnes ikke i Beerzebub. Sendingen er stoppet.";
+            else if (server != b.link.server) state = "API-adressen er endret. Velg øl på nytt.";
+            else if (id(g_pill) == 0) state = "Velg Pill under Øl og Pill, så starter sendingen.";
+            else if (b.hold || !has_key) state = "Målingene samles i kø til feilen er rettet.";
+            else state = "Hver ny måling fra Pillen sendes.";
+          }
+
+          std::string last = b.ok_any ? (b.ok_epoch ? when(b.ok_epoch) : std::string("ja")) : std::string("ingen siden oppstart");
+          std::string err = b.error.empty() ? std::string("ingen") : when(b.error_epoch) + (b.error_epoch ? "  " : "") + b.error;
+          if (b.discarded > 0) err += "  (" + nivamaler::fmt0(b.discarded) + (b.discarded == 1 ? " måling forkastet)" : " målinger forkastet)");
+
+          lv_label_set_text((lv_obj_t *) id(lbl_bz_brew), brew.c_str());
+          lv_label_set_text((lv_obj_t *) id(lbl_bz_state), state.c_str());
+          std::string info = "Tilkobling:  " + conn + "\nSiste overføring:  " + last +
+                             "\nVenter på sending:  " + nivamaler::fmt0(b.queue.count) + "\nSiste feil:  " + err;
+          lv_label_set_text((lv_obj_t *) id(lbl_bz_info), info.c_str());
+          lv_label_set_text((lv_obj_t *) id(lbl_bz_action), b.link.active ? "Avslutt måling" : "Velg øl");
+
+          auto pub = [](template_::TemplateTextSensor *s, const std::string &v) {
+            if (!s->has_state() || s->state != v) s->publish_state(v);
+          };
+          pub(id(ts_bz_conn), conn);
+          pub(id(ts_bz_brew), brew + ". " + state);
+          pub(id(ts_bz_last), last + (b.queue.count > 0 ? "  ·  " + nivamaler::fmt0(b.queue.count) + " venter" : std::string()));
+          pub(id(ts_bz_error), nivamaler::utf8_trim(err, 250));
 
   # Valgfritt: sender temperatur og SG til Brewfather (Custom Stream).
   # Skjermen heter «UniMeasure-» pluss de fire siste tegnene i sin egen adresse,
@@ -1447,6 +1960,8 @@ interval:
       - script.execute: refresh_status
       - script.execute: refresh_dash
       - script.execute: refresh_head
+      - script.execute: bz_tick
+      - script.execute: refresh_bz
       - if:
           condition:
             lvgl.page.is_showing: p_pills
@@ -1466,6 +1981,12 @@ interval:
           if (ok) h.push(p->r.temp_c, p->r.sg, epoch);
           else if (h.count > 0) h.push(NAN, NAN, epoch);
       - script.execute: refresh_dash
+
+  - interval: 1min
+    then:
+      - script.execute:
+          id: bz_save
+          shutdown: false
 
   - interval: 30min
     startup_delay: 30min
